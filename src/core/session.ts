@@ -183,7 +183,7 @@ export class Session {
     for (const [name, start] of tries) {
       const started = Date.now();
       try { const b = await start(); debugTime(`启动浏览器（${name}${options.headless ? '，无界面' : ''}）`, undefined, started); return b; } catch (e) {
-        failures.push(`${name}：${String((e as Error).message ?? e).replace(/\u001b\[[0-9;]*m/g, '').split('\n').find((l) => l.trim() && !/^browserType\.launch/.test(l.trim()))?.trim().slice(0, 160) ?? '启动失败'}`);
+        failures.push(`${name}：${String((e as Error).message ?? e).replace(/\u001b\[[0-9;]*m/g, '').split('\n').find((l) => l.trim() && !l.trim().startsWith('browserType.launch'))?.trim().slice(0, 160) ?? '启动失败'}`);
       }
     }
     const missing = failures.every((f) => /Executable doesn't exist|Chromium distribution .* is not found|not found at|ENOENT/i.test(f));

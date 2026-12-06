@@ -98,7 +98,7 @@ describe('校车', () => {
     await readBus({ getText: async (url, init) => { calls.push({ url, body: init?.body }); return { url, status: 200, text: busBody }; } }, true);
     expect(calls[0].url).toContain('/sso/');
     expect(calls[1]).toEqual({ url: expect.stringContaining('/fudanbus/'), body: 'holiday=1' });
-    await expect(readBus({ getText: async (url) => ({ url: 'https://zlapp.fudan.edu.cn/uc/wap/login', status: 200, text: '<html>登录</html>' }) }, false)).rejects.toBeInstanceOf(NeedLoginError);
+    await expect(readBus({ getText: async (_url) => ({ url: 'https://zlapp.fudan.edu.cn/uc/wap/login', status: 200, text: '<html>登录</html>' }) }, false)).rejects.toBeInstanceOf(NeedLoginError);
   });
 
   it('后台请求被带到统一身份认证时，用浏览器走完单点登录再读', async () => {

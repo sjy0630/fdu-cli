@@ -15,6 +15,8 @@ export function baseDir(): string {
   return join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'fdu-cli');
 }
 
+let tmpSeq = 0;
+
 export class Store {
   readonly dir: string;
   constructor(profile = process.env.FDU_PROFILE || 'default') {
@@ -45,7 +47,7 @@ export class Store {
     const file = this.path(name);
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     try { chmodSync(dirname(file), 0o700); } catch { /* Windows 上忽略 */ }
-    const tmp = `${file}.${process.pid}.tmp`;
+    const tmp = `${file}.${process.pid}.${++tmpSeq}.tmp`;
     writeFileSync(tmp, JSON.stringify(value, null, 2), { mode: 0o600 });
     renameSync(tmp, file);
     try { chmodSync(file, 0o600); } catch { /* Windows 上忽略 */ }

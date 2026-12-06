@@ -6,7 +6,7 @@
 src/
   cli.ts            命令行入口：解析参数、输出 JSON、退出码
   mcp.ts            fdu mcp：把操作表注册成 MCP 工具（stdio）
-  ops.ts            操作表：每个命令定义一次（参数、需要的登录、是否隐私、效果），命令行和 MCP 共用
+  ops/              操作表（按域分文件，index.ts 汇总）：每个命令定义一次（参数、需要的登录、是否隐私、效果），命令行和 MCP 共用
   run.ts            参数校验、错误统一、describe
   reference.ts      生成 skills/fdu-cli/reference.md
   core/

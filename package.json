@@ -20,8 +20,9 @@
     "build": "node scripts/build.mjs",
     "dev": "tsx src/cli.ts",
     "typecheck": "tsc --noEmit",
+    "lint": "oxlint --deny-warnings src tests scripts",
     "test": "vitest run",
-    "check": "npm run typecheck && npm test && npm run build",
+    "check": "npm run typecheck && npm run lint && npm test && npm run build",
     "docs": "tsx scripts/gen-docs.ts",
     "prepublishOnly": "node scripts/build.mjs"
   },
@@ -37,6 +38,7 @@
     "@types/mailparser": "3.9.0",
     "@types/node": "22.20.5",
     "esbuild": "0.28.2",
+    "oxlint": "^1.96.0",
     "tsx": "4.23.15",
     "typescript": "5.9.3",
     "vitest": "3.2.7"

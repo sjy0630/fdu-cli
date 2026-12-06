@@ -56,7 +56,7 @@ export interface CapturedCall {
   response: Shape | ReturnType<typeof htmlOutline> | string;
 }
 
-const FIELD = /^[\w.\[\]-]{1,60}$/;
+const FIELD = /^[\w.[\]-]{1,60}$/;
 
 /** 请求体的字段名；不是表单 / JSON 对象的请求体（比如一段日志）不记内容 */
 function fieldsOf(postData?: string): string[] {
@@ -113,7 +113,7 @@ export async function describeCall(r: { method: string; url: string; status: num
   const trimmed = text.trim();
   if (/json/.test(r.contentType) || /^[[{]/.test(trimmed)) {
     try { response = shapeOf(JSON.parse(trimmed)); } catch { /* 保留类型说明 */ }
-  } else if (/html|xml/.test(r.contentType) || /^</.test(trimmed)) {
+  } else if (/html|xml/.test(r.contentType) || trimmed.startsWith('<')) {
     const inner = /<!\[CDATA\[([\s\S]*?)\]\]>/.exec(trimmed)?.[1] ?? trimmed;
     response = htmlOutline(inner);
   }

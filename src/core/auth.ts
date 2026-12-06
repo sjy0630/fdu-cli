@@ -26,7 +26,8 @@ export function sessionAuth(session: Session): FudanAuth {
     async fetch(platform, url, init) {
       const headers: Record<string, string> = {};
       new Headers(init?.headers).forEach((v, k) => { headers[k] = v; });
-      const r = await session.fetch(platform, url, { method: init?.method, headers, body: typeof init?.body === 'string' ? init.body : undefined });
+      // CanvasClient 等调用方自己处理 429 / 5xx 重试（遵循 Retry-After），这里不再叠加重试
+      const r = await session.fetch(platform, url, { method: init?.method, headers, body: typeof init?.body === 'string' ? init.body : undefined, retries: 0 });
       const nullBody = [101, 204, 205, 304].includes(r.status);
       const res = new Response(nullBody ? null : new Uint8Array(r.body), { status: r.status, headers: safeHeaders(r.headers) });
       Object.defineProperty(res, 'url', { value: r.url });

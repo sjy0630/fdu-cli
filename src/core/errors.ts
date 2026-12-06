@@ -24,11 +24,12 @@ export class FduError extends Error {
   }
 }
 
-/** 错误信息里可能夹带 Cookie、令牌：像「名字=很长的值」和很长的随机串一律遮掉 */
+/** 错误信息里可能夹带 Cookie、令牌：像「名字=很长的值」、JWT 和很长的随机串一律遮掉（不误伤带 / 的路径） */
 export function redact(s: string): string {
   return s
     .replace(/([\w-]*(?:token|csrf|session|cookie|ticket|auth|key|sid)[\w-]*)=([^;\s"',&]+)/gi, '$1=***')
-    .replace(/[A-Za-z0-9%+/_-]{32,}={0,2}/g, '***');
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?\b/g, '***')
+    .replace(/[A-Za-z0-9%+_-]{32,}={0,2}/g, '***');
 }
 
 const PARSE_HINT = '这不是网络问题。请到 https://github.com/sjy0630/fdu-cli/issues 反馈（附上这条信息）；有账号的话可以运行 `fdu dev capture --url <页面>` 录下接口结构一起发来。';

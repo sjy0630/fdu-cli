@@ -59,7 +59,7 @@ args = ["mcp"]
 
 技能：把 `skills/fdu-cli` 复制到 `~/.codex/skills/`。
 
-其他支持 MCP 的客户端（Cursor、Cline、Claude Desktop 等）同理：命令 `fdu`，参数 `mcp`，stdio 方式。
+其他支持 MCP 的客户端（Cursor、Cline、Claude Desktop 等）同理：命令 `fdu`，参数 `mcp`，stdio 方式。想减少工具数量省上下文时可加 `--only`，例如 `fdu mcp --only overview,jw,elearning`。
 
 接好以后直接问：「这周有哪些 DDL」「帮我找个下午能自习到六点的教室」「数据结构这门课怎么考、口碑怎么样」「把上周三那节课的回放总结一下」「我借的书哪本快到期了」。
 

@@ -86,13 +86,14 @@ describe('MCP 里登录不阻塞', () => {
     expect(r).toMatchObject({ ok: false, error: { code: 'NEED_LOGIN', message: expect.stringContaining('登录窗口') } });
   });
 
-  it('MCP 里看不到会丢登录状态的 force', () => {
+  it('MCP 里看不到会丢登录状态的 force 和会覆盖文件的 overwrite', () => {
     expect(Object.keys(mcpShape(findOp('auth.login')!))).toEqual(['webvpn', 'url']);
+    expect(Object.keys(mcpShape(findOp('calendar.export')!))).not.toContain('overwrite');
   });
 });
 
 describe('错误分类', async () => {
-  const { toFduError } = await import('../src/core/errors');
+  const { redact, toFduError } = await import('../src/core/errors');
   it('解析出错归为页面改版，不让用户去查网络', () => {
     expect(toFduError(new TypeError("Cannot read properties of undefined (reading 'data')")).code).toBe('FORMAT_CHANGED');
     expect(toFduError(new SyntaxError('Unexpected token < in JSON at position 0')).code).toBe('FORMAT_CHANGED');
@@ -107,6 +108,25 @@ describe('错误分类', async () => {
   it('runOp 写上是哪个命令解析出错', async () => {
     const op = { name: 'x.parse', summary: 'test op', login: 'none' as const, effect: 'read' as const, params: {}, run: async () => { throw new TypeError('bad'); } };
     expect(await runOp(op, {} as Ctx, {})).toMatchObject({ ok: false, error: { code: 'FORMAT_CHANGED', message: expect.stringContaining('x.parse') } });
+  });
+  it('redact 遮掉 JWT 和长随机串，不误伤普通 URL 路径', () => {
+    expect(redact('GET https://elearning.fudan.edu.cn/api/v1/courses/12345/assignments/67890 failed')).toContain('/api/v1/courses/12345/assignments/67890');
+    expect(redact('token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456')).toBe('token ***');
+  });
+});
+
+describe('sessionAuth 不叠加重试', async () => {
+  const { sessionAuth } = await import('../src/core/auth');
+  it('向 Session.fetch 传 retries: 0，避免和 CanvasClient 重试叠加', async () => {
+    let seenRetries: number | undefined;
+    const fakeSession = {
+      fetch: async (_p: string, _u: string, init?: { retries?: number }) => {
+        seenRetries = init?.retries;
+        return { status: 200, url: 'https://elearning.fudan.edu.cn/api/v1/courses', contentType: 'application/json', text: '[]', body: Buffer.from('[]'), headers: {} };
+      },
+    } as unknown as Session;
+    await sessionAuth(fakeSession).fetch('elearning', 'https://elearning.fudan.edu.cn/api/v1/courses');
+    expect(seenRetries).toBe(0);
   });
 });
 
@@ -126,18 +146,20 @@ describe('缓存有效期', async () => {
   });
 });
 
-describe('doctor 检查登录文件权限', async () => {
+describe('doctor 检查登录文件权限与图书馆状态', async () => {
   const { runDoctor } = await import('../src/services/doctor');
-  it('其他用户能读 mail.json 时提醒', async () => {
+  it('其他用户能读 mail.json 时提醒，并报告图书馆令牌状态', async () => {
     const r = await runDoctor({
       nodeVersion: 'v22.0.0', platform: 'linux', configDir: '/cfg', configDirState: () => ({ writable: true, mode: 0o700 }),
       secretFiles: () => [{ name: 'state.json', mode: 0o600 }, { name: 'mail.json', mode: 0o644 }],
       browser: async () => 'chromium', reach: async (url) => ({ status: 200, url }),
-      login: async () => ({ hasState: false, elearning: 'need_login', jwfw: 'need_login', webvpn: false }), treehole: false, mail: true,
+      login: async () => ({ hasState: false, elearning: 'need_login', jwfw: 'need_login', webvpn: false }),
+      library: { loggedIn: false, expired: true }, treehole: false, mail: true,
     });
     const c = r.checks.find((x) => x.name === '登录文件权限');
     expect(c).toMatchObject({ status: 'warn', detail: expect.stringContaining('mail.json（644）'), fix: expect.stringContaining('chmod 600') });
     expect(c!.detail).not.toContain('state.json');
+    expect(r.checks.find((x) => x.name === '图书馆借阅')).toMatchObject({ status: 'warn', detail: expect.stringContaining('过期'), fix: expect.stringContaining('fdu library login') });
   });
 });
 

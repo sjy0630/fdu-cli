@@ -36,13 +36,22 @@ export function toolDescription(op: Op): string {
   ].filter(Boolean).join('\n');
 }
 
-export function buildServer(session: Session, store: Store): McpServer {
+/** 按 --only 过滤要开放给 MCP 的工具：可写服务组名（如 jw、overview）或完整操作名（如 jw.grades / jw_grades） */
+export function matchOnly(op: Op, only?: string[]): boolean {
+  if (!only?.length) return true;
+  const set = new Set(only.map((s) => s.trim().toLowerCase().replace('_', '.')).filter(Boolean));
+  if (!set.size) return true;
+  const [group] = op.name.split('.');
+  return set.has(group) || set.has(op.name);
+}
+
+export function buildServer(session: Session, store: Store, opts: { only?: string[] } = {}): McpServer {
   const server = new McpServer({ name: 'fudan', version: VERSION });
   // 所有调用共用一个登录会话和浏览器：排队一个个来，免得一个调用结束时关掉另一个正在用的浏览器
   let queue: Promise<unknown> = Promise.resolve();
   const serial = <T>(fn: () => Promise<T>): Promise<T> => { const next = queue.then(fn, fn); queue = next.catch(() => undefined); return next; };
   for (const op of OPS) {
-    if (op.mcp === false) continue;
+    if (op.mcp === false || !matchOnly(op, opts.only)) continue;
     server.registerTool(op.name.replace('.', '_'), {
       description: toolDescription(op),
       inputSchema: mcpShape(op),
@@ -61,10 +70,10 @@ export function buildServer(session: Session, store: Store): McpServer {
 }
 
 /** fdu mcp：以 stdio 方式运行 MCP 服务（Claude Code、Codex、Cursor 等都支持） */
-export async function serveMcp(opts: { profile?: string; browser?: string } = {}): Promise<void> {
+export async function serveMcp(opts: { profile?: string; browser?: string; only?: string[] } = {}): Promise<void> {
   const store = new Store(opts.profile);
   const session = new Session(store, { browserPath: opts.browser });
-  const server = buildServer(session, store);
+  const server = buildServer(session, store, { only: opts.only });
   const shutdown = async () => { await session.close(); process.exit(0); };
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());

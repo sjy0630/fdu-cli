@@ -21,6 +21,7 @@ export interface DoctorDeps {
   login(): Promise<{ hasState: boolean; elearning: string; jwfw: string; webvpn: boolean }>;
   treehole: boolean;
   mail: boolean;
+  library?: { loggedIn: boolean; expired?: boolean; expiresAt?: string };
   proxy?: string;
 }
 
@@ -93,6 +94,13 @@ export async function runDoctor(d: DoctorDeps): Promise<{ healthy: boolean; chec
     }
   } catch (e) {
     checks.push({ name: '复旦账号', status: 'warn', detail: `查不到登录状态：${String((e as Error).message ?? e).slice(0, 120)}` });
+  }
+  if (d.library) {
+    checks.push(d.library.loggedIn
+      ? { name: '图书馆借阅', status: 'ok', detail: d.library.expiresAt ? `已登录（有效期至 ${d.library.expiresAt}）` : '已登录' }
+      : d.library.expired
+        ? { name: '图书馆借阅', status: 'warn', detail: '登录令牌已过期', fix: '运行 fdu library login 重新登录' }
+        : { name: '图书馆借阅', status: 'warn', detail: '没有登录（不查借阅可以忽略）', fix: '运行 fdu library login' });
   }
   checks.push(d.treehole ? { name: '树洞账号', status: 'ok', detail: '已登录' } : { name: '树洞账号', status: 'warn', detail: '没有登录（不用树洞、蛋壳课评可以忽略）', fix: 'fdu hole login --email 学号@m.fudan.edu.cn' });
   checks.push(d.mail ? { name: '学生邮箱', status: 'ok', detail: '已配置' } : { name: '学生邮箱', status: 'warn', detail: '没有配置（不查邮件可以忽略）', fix: 'fdu mail setup --user 学号@m.fudan.edu.cn' });

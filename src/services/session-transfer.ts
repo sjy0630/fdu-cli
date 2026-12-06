@@ -40,7 +40,7 @@ interface Cookie { name: string; domain: string; expires: number }
  * expires = -1 的是会话 Cookie：有效期由学校服务器决定（通常是闲置一段时间后失效），看不出具体时间。
  */
 export function cookieExpiry(state: unknown, now = Date.now()): { site: string; persistent: { name: string; expiresAt: string; daysLeft: number }[]; sessionOnly: number }[] {
-  const cookies = ((state as { cookies?: Cookie[] })?.cookies ?? []).filter((c) => /fudan\.edu\.cn$/.test(c.domain.replace(/^\./, '')));
+  const cookies = ((state as { cookies?: Cookie[] })?.cookies ?? []).filter((c) => c.domain.replace(/^\./, '').endsWith('fudan.edu.cn'));
   const bySite = new Map<string, Cookie[]>();
   for (const c of cookies) {
     const site = c.domain.replace(/^\./, '');

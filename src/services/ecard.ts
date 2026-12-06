@@ -63,7 +63,7 @@ export function parseConsumePage(body: string): { records: CardRecord[]; pages?:
     const num = /[-+]?\d+(?:\.\d+)?/.exec(rawAmount)?.[0];
     if (num === undefined) return;
     const value = Math.abs(Number(num));
-    const signed = /^-/.test(num) ? -value : /^\+/.test(num) ? value : INCOME.test(type) ? value : -value;
+    const signed = num.startsWith('-') ? -value : num.startsWith('+') ? value : INCOME.test(type) ? value : -value;
     records.push({ time: shanghaiIso(y, mo, d, h, mi, sec), type, merchant, amount: Math.round(signed * 100) / 100 });
   });
   return { records, pages: pages ? Number(pages) : undefined };

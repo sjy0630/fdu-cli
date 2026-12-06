@@ -17,6 +17,8 @@ const ALIASES: Record<string, string> = {
   todo: 'elearning.todo', today: 'overview.today', week: 'overview.week',
 };
 const GLOBAL = new Set(['compact', 'profile', 'browser', 'headed', 'cached']);
+/** 已知的全局布尔开关：放在子命令前面（如 fdu --compact jw exams）时不能把后面的子命令当成参数值吃掉 */
+const GLOBAL_BOOL = new Set(['compact', 'headed', 'cached', 'help', 'version']);
 
 export interface ParsedArgs { positionals: string[]; flags: Record<string, string | true> }
 
@@ -32,7 +34,9 @@ export function parseArgs(argv: string[]): ParsedArgs {
       if (eq > 0) { flags[a.slice(2, eq)] = a.slice(eq + 1); continue; }
       const key = a.slice(2);
       const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith('--')) { flags[key] = next; i++; } else flags[key] = true;
+      if (GLOBAL_BOOL.has(key)) {
+        if (next === 'true' || next === 'false') { flags[key] = next; i++; } else flags[key] = true;
+      } else if (next !== undefined && !next.startsWith('--')) { flags[key] = next; i++; } else flags[key] = true;
     } else if (a === '-h') flags.help = true;
     else if (a === '-v') flags.version = true;
     else positionals.push(a);
@@ -112,7 +116,8 @@ async function main(argv: string[]): Promise<number> {
   }
   const profile = typeof flags.profile === 'string' ? flags.profile : undefined;
   const browser = typeof flags.browser === 'string' ? flags.browser : undefined;
-  if (first === 'mcp') { await serveMcp({ profile, browser }); return -1; }
+  const only = typeof flags.only === 'string' ? flags.only.split(/[,，\s]+/).filter(Boolean) : undefined;
+  if (first === 'mcp') { await serveMcp({ profile, browser, only }); return -1; }
   if (first === 'services') {
     print({ ok: true, data: OPS.map((o) => ({ name: o.name, command: `fdu ${o.name.replace('.', ' ')}`, summary: o.summary, login: o.login, effect: o.effect, sensitive: !!o.sensitive })) });
     return 0;

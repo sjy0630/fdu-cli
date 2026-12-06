@@ -210,8 +210,8 @@ export async function readSelectedCourses(reader: CampusReader, which = 'current
 export function profileFactsFromText(text: string): { department?: string; major?: string; grade?: string } {
   const find = (re: RegExp) => text.match(re)?.[1]?.trim();
   return {
-    department: find(/(?:^|\n)[\w.\[\]]*?(?:department|depart|college)(?:Name)?(?:\.nameZh)?: ([^\n]{2,40})/i),
-    major: find(/(?:^|\n)[\w.\[\]]*?major(?:Name)?(?:\.nameZh)?: ([^\n]{2,40})/i),
-    grade: find(/(?:^|\n)[\w.\[\]]*?(?:grade|enrollYear|year)(?:Name)?: (20\d{2})/i),
+    department: find(/(?:^|\n)[\w.[\]]*?(?:department|depart|college)(?:Name)?(?:\.nameZh)?: ([^\n]{2,40})/i),
+    major: find(/(?:^|\n)[\w.[\]]*?major(?:Name)?(?:\.nameZh)?: ([^\n]{2,40})/i),
+    grade: find(/(?:^|\n)[\w.[\]]*?(?:grade|enrollYear|year)(?:Name)?: (20\d{2})/i),
   };
 }

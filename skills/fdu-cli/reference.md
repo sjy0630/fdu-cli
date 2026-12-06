@@ -66,7 +66,7 @@ fdu login --url https://my.fudan.edu.cn/simple_list/stqk
 
 ### `fdu auth status`
 
-各系统的登录状态（复旦账号、WebVPN、树洞、学生邮箱）。
+各系统的登录状态（复旦账号、WebVPN、图书馆借阅、树洞、学生邮箱）。
 
 登录：不用 · 只读 · MCP：`auth_status`
 
@@ -742,7 +742,7 @@ fdu bus schedule --holiday
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `--uid` | string | 是 |  |
-| `--days` | integer |  | 在最近几天里找，默认 30 |
+| `--days` | integer |  | 兼容保留参数，按 uid 直接读取时不再需要 |
 
 ## 日历
 

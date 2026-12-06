@@ -25,6 +25,10 @@ afterAll(() => { for (const [k, v] of Object.entries(saved)) if (v !== undefined
 describe('命令行参数', () => {
   it('--key value、--key=value、--flag、简写', () => {
     expect(parseArgs(['jw', 'grades', '--semester', '2026', '--compact', '--days=7'])).toEqual({ positionals: ['jw', 'grades'], flags: { semester: '2026', compact: true, days: '7' } });
+    expect(parseArgs(['--compact', 'jw', 'exams'])).toEqual({ positionals: ['jw', 'exams'], flags: { compact: true } });
+    expect(parseArgs(['--headed', 'login'])).toEqual({ positionals: ['login'], flags: { headed: true } });
+    expect(parseArgs(['--cached', 'jw', 'grades'])).toEqual({ positionals: ['jw', 'grades'], flags: { cached: true } });
+    expect(parseArgs(['--compact', 'false', 'jw', 'exams'])).toEqual({ positionals: ['jw', 'exams'], flags: { compact: 'false' } });
     expect(resolveOpName(['login'])).toEqual({ name: 'auth.login', rest: [] });
     expect(resolveOpName(['jw', 'grades'])).toEqual({ name: 'jw.grades', rest: [] });
     expect(resolveOpName(['jw.grades', 'extra'])).toEqual({ name: 'jw.grades', rest: ['extra'] });
@@ -94,16 +98,28 @@ describe('操作表', () => {
     expect(r.isError).toBe(true);
     expect(JSON.parse((r.content as { text: string }[])[0].text)).toMatchObject({ code: 'NEED_LOGIN' });
     await client.close();
+
+    // --only 按服务组或单个操作筛选开放给 MCP 的工具
+    const filtered = buildServer(session, store, { only: ['overview', 'jw.grades'] });
+    const [fa, fb] = InMemoryTransport.createLinkedPair();
+    await filtered.connect(fa);
+    const fclient = new Client({ name: 't2', version: '0' });
+    await fclient.connect(fb);
+    const { tools: ftools } = await fclient.listTools();
+    expect(ftools.map((t) => t.name).sort()).toEqual(['jw_grades', 'overview_today', 'overview_week']);
+    await fclient.close();
     await session.close();
   });
 });
 
 describe('本地文件', () => {
-  it('配置目录 700、文件 600；写入是原子的', () => {
+  it('配置目录 700、文件 600；写入是原子的，同进程连续并发写不冲突', async () => {
     process.env.FDU_HOME = tmp();
     const store = new Store('p1');
     store.writeJson('x.json', { a: 1 });
     expect(store.readJson('x.json')).toEqual({ a: 1 });
+    await Promise.all(Array.from({ length: 10 }, (_, i) => Promise.resolve().then(() => store.writeJson('x.json', { i }))));
+    expect(typeof store.readJson<{ i: number }>('x.json')?.i).toBe('number');
     if (process.platform !== 'win32') {
       expect(statSync(store.path('x.json')).mode & 0o777).toBe(0o600);
       expect(statSync(store.dir).mode & 0o777).toBe(0o700);
