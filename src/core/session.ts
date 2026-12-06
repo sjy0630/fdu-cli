@@ -426,6 +426,21 @@ export class Session {
       }
       if (opts.steps?.length) await waitSettled(settleMs, Math.min(timeoutMs, 15_000));
 
+      let title = '';
+      let html = '';
+      let finalUrl = url;
+      const captureSnapshot = async () => {
+        if (page.isClosed()) return;
+        finalUrl = page.url() || finalUrl;
+        title = await page.title().catch(() => title);
+        html = await page.evaluate(`(() => {
+          const parts = [document.documentElement.outerHTML];
+          for (const f of document.querySelectorAll('iframe')) { try { if (f.contentDocument) parts.push(f.contentDocument.documentElement.outerHTML); } catch {} }
+          return parts.join('\\n');
+        })()`).then((v) => String(v ?? '')).catch(() => html);
+      };
+      await captureSnapshot();
+
       if (opts.handoff && !page.isClosed()) {
         opts.onHandoff?.('已在浏览器里打开页面并执行预填步骤：请核对内容后手动点击提交，完成后关掉浏览器窗口即可（最长等待 5 分钟）。');
         let timer: NodeJS.Timeout | undefined;
@@ -437,16 +452,8 @@ export class Session {
       }
 
       await Promise.all(pending);
-      const finalUrl = (!page.isClosed() ? page.url() : '') || url;
+      await captureSnapshot();
       if (isUisLoginUrl(finalUrl)) throw new NeedLoginError(opts.platform ?? 'jwfw', undefined, { url });
-      const title = !page.isClosed() ? await page.title().catch(() => '') : '';
-      const html = !page.isClosed()
-        ? await page.evaluate(`(() => {
-            const parts = [document.documentElement.outerHTML];
-            for (const f of document.querySelectorAll('iframe')) { try { if (f.contentDocument) parts.push(f.contentDocument.documentElement.outerHTML); } catch {} }
-            return parts.join('\\n');
-          })()`).then((v) => String(v ?? '')).catch(() => '')
-        : '';
       if (browser.isConnected()) {
         const state = await context.storageState().catch(() => undefined);
         if (state) {
@@ -567,69 +574,80 @@ export class Session {
   }
 }
 
-/** 在页面（含同源 iframe）里执行单步交互：优先按语义角色 / 标签定位 */
+/** 在页面（含同源 iframe）里执行单步交互：最多等 5 秒等前端异步渲染出目标控件，优先按语义角色 / 标签定位 */
 async function runPageStep(page: Page, step: PageAction): Promise<void> {
   if (step.action === 'wait') {
     await sleep(Math.min(Math.max(step.seconds ?? 2, 0.5), 10) * 1000);
     return;
   }
-  const frames = [page.mainFrame(), ...page.frames().filter((f) => f !== page.mainFrame())];
+  const deadline = Date.now() + 5_000;
   if (step.action === 'click') {
-    for (const frame of frames) {
-      const candidates = [
-        frame.getByRole('tab', { name: step.text, exact: true }),
-        frame.getByRole('button', { name: step.text, exact: true }),
-        frame.getByRole('link', { name: step.text, exact: true }),
-        frame.getByText(step.text, { exact: true }),
-        frame.getByText(step.text),
-      ];
-      for (const loc of candidates) {
-        const first = loc.first();
-        if (await first.isVisible().catch(() => false)) {
-          await first.click({ timeout: 5_000 });
-          return;
+    while (Date.now() < deadline) {
+      const frames = [page.mainFrame(), ...page.frames().filter((f) => f !== page.mainFrame())];
+      for (const frame of frames) {
+        const candidates = [
+          frame.getByRole('tab', { name: step.text, exact: true }),
+          frame.getByRole('button', { name: step.text, exact: true }),
+          frame.getByRole('link', { name: step.text, exact: true }),
+          frame.getByText(step.text, { exact: true }),
+          frame.getByText(step.text),
+        ];
+        for (const loc of candidates) {
+          const first = loc.first();
+          if (await first.isVisible().catch(() => false)) {
+            await first.click({ timeout: 5_000 });
+            return;
+          }
         }
       }
+      await sleep(250);
     }
     throw new FduError('NOT_FOUND', `页面上没有找到可点击的「${step.text}」。`, '先用 `fdu ehall read --url <地址>` 查看页面上的 controls（按钮和 Tab 名称）。');
   }
   if (step.action === 'fill') {
-    for (const frame of frames) {
-      const candidates = [
-        frame.getByLabel(step.label),
-        frame.getByPlaceholder(step.label),
-        frame.locator('.el-form-item, .ant-form-item', { hasText: step.label }).locator('input:not([type="hidden"]), textarea'),
-      ];
-      for (const loc of candidates) {
-        const first = loc.first();
-        if (await first.isVisible().catch(() => false)) {
-          await first.fill(step.value, { timeout: 5_000 });
-          return;
+    while (Date.now() < deadline) {
+      const frames = [page.mainFrame(), ...page.frames().filter((f) => f !== page.mainFrame())];
+      for (const frame of frames) {
+        const candidates = [
+          frame.getByLabel(step.label),
+          frame.getByPlaceholder(step.label),
+          frame.locator('.el-form-item, .ant-form-item', { hasText: step.label }).locator('input:not([type="hidden"]), textarea'),
+        ];
+        for (const loc of candidates) {
+          const first = loc.first();
+          if (await first.isVisible().catch(() => false)) {
+            await first.fill(step.value, { timeout: 5_000 });
+            return;
+          }
         }
       }
+      await sleep(250);
     }
     throw new FduError('NOT_FOUND', `页面上没有找到输入框「${step.label}」。`, '先用 `fdu ehall read --url <地址>` 查看页面上的 controls。');
   }
   if (step.action === 'select') {
-    for (const frame of frames) {
-      const native = frame.getByLabel(step.label).first();
-      if (await native.isVisible().catch(() => false)) {
-        const tag = await native.evaluate((el) => el.tagName.toLowerCase()).catch(() => '');
-        if (tag === 'select') {
-          await native.selectOption({ label: step.value }).catch(() => native.selectOption(step.value));
-          return;
+    while (Date.now() < deadline) {
+      const frames = [page.mainFrame(), ...page.frames().filter((f) => f !== page.mainFrame())];
+      for (const frame of frames) {
+        const native = frame.getByLabel(step.label).first();
+        if (await native.isVisible().catch(() => false)) {
+          const tag = await native.evaluate((el) => el.tagName.toLowerCase()).catch(() => '');
+          if (tag === 'select') {
+            await native.selectOption({ label: step.value }).catch(() => native.selectOption(step.value));
+            return;
+          }
+        }
+        const trigger = frame.locator('.el-form-item, .ant-form-item', { hasText: step.label }).locator('.el-select, .ant-select, input').first();
+        if (await trigger.isVisible().catch(() => false)) {
+          await trigger.click({ timeout: 5_000 });
+          await sleep(300);
+          const opt = page.getByRole('option', { name: step.value }).first();
+          if (await opt.isVisible().catch(() => false)) { await opt.click({ timeout: 5_000 }); return; }
+          const fallback = page.getByText(step.value, { exact: true }).last();
+          if (await fallback.isVisible().catch(() => false)) { await fallback.click({ timeout: 5_000 }); return; }
         }
       }
-      // ElementUI / AntDesign 自定义下拉框：先点输入框展开，再点下拉选项
-      const trigger = frame.locator('.el-form-item, .ant-form-item', { hasText: step.label }).locator('.el-select, .ant-select, input').first();
-      if (await trigger.isVisible().catch(() => false)) {
-        await trigger.click({ timeout: 5_000 });
-        await sleep(300);
-        const opt = page.getByRole('option', { name: step.value }).first();
-        if (await opt.isVisible().catch(() => false)) { await opt.click({ timeout: 5_000 }); return; }
-        const fallback = page.getByText(step.value, { exact: true }).last();
-        if (await fallback.isVisible().catch(() => false)) { await fallback.click({ timeout: 5_000 }); return; }
-      }
+      await sleep(250);
     }
     throw new FduError('NOT_FOUND', `页面上没有找到下拉项「${step.label} = ${step.value}」。`);
   }

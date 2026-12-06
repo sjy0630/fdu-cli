@@ -469,6 +469,20 @@ var Session = class {
         await sleep(350);
       }
       if (opts.steps?.length) await waitSettled(settleMs, Math.min(timeoutMs, 15e3));
+      let title = "";
+      let html = "";
+      let finalUrl = url;
+      const captureSnapshot = async () => {
+        if (page.isClosed()) return;
+        finalUrl = page.url() || finalUrl;
+        title = await page.title().catch(() => title);
+        html = await page.evaluate(`(() => {
+          const parts = [document.documentElement.outerHTML];
+          for (const f of document.querySelectorAll('iframe')) { try { if (f.contentDocument) parts.push(f.contentDocument.documentElement.outerHTML); } catch {} }
+          return parts.join('\\n');
+        })()`).then((v) => String(v ?? "")).catch(() => html);
+      };
+      await captureSnapshot();
       if (opts.handoff && !page.isClosed()) {
         opts.onHandoff?.("\u5DF2\u5728\u6D4F\u89C8\u5668\u91CC\u6253\u5F00\u9875\u9762\u5E76\u6267\u884C\u9884\u586B\u6B65\u9AA4\uFF1A\u8BF7\u6838\u5BF9\u5185\u5BB9\u540E\u624B\u52A8\u70B9\u51FB\u63D0\u4EA4\uFF0C\u5B8C\u6210\u540E\u5173\u6389\u6D4F\u89C8\u5668\u7A97\u53E3\u5373\u53EF\uFF08\u6700\u957F\u7B49\u5F85 5 \u5206\u949F\uFF09\u3002");
         let timer;
@@ -485,14 +499,8 @@ var Session = class {
         clearTimeout(timer);
       }
       await Promise.all(pending);
-      const finalUrl = (!page.isClosed() ? page.url() : "") || url;
+      await captureSnapshot();
       if (isUisLoginUrl(finalUrl)) throw new NeedLoginError(opts.platform ?? "jwfw", void 0, { url });
-      const title = !page.isClosed() ? await page.title().catch(() => "") : "";
-      const html = !page.isClosed() ? await page.evaluate(`(() => {
-            const parts = [document.documentElement.outerHTML];
-            for (const f of document.querySelectorAll('iframe')) { try { if (f.contentDocument) parts.push(f.contentDocument.documentElement.outerHTML); } catch {} }
-            return parts.join('\\n');
-          })()`).then((v) => String(v ?? "")).catch(() => "") : "";
       if (browser.isConnected()) {
         const state = await context.storageState().catch(() => void 0);
         if (state) {
@@ -618,68 +626,80 @@ async function runPageStep(page, step) {
     await sleep(Math.min(Math.max(step.seconds ?? 2, 0.5), 10) * 1e3);
     return;
   }
-  const frames = [page.mainFrame(), ...page.frames().filter((f) => f !== page.mainFrame())];
+  const deadline = Date.now() + 5e3;
   if (step.action === "click") {
-    for (const frame of frames) {
-      const candidates = [
-        frame.getByRole("tab", { name: step.text, exact: true }),
-        frame.getByRole("button", { name: step.text, exact: true }),
-        frame.getByRole("link", { name: step.text, exact: true }),
-        frame.getByText(step.text, { exact: true }),
-        frame.getByText(step.text)
-      ];
-      for (const loc of candidates) {
-        const first2 = loc.first();
-        if (await first2.isVisible().catch(() => false)) {
-          await first2.click({ timeout: 5e3 });
-          return;
+    while (Date.now() < deadline) {
+      const frames = [page.mainFrame(), ...page.frames().filter((f) => f !== page.mainFrame())];
+      for (const frame of frames) {
+        const candidates = [
+          frame.getByRole("tab", { name: step.text, exact: true }),
+          frame.getByRole("button", { name: step.text, exact: true }),
+          frame.getByRole("link", { name: step.text, exact: true }),
+          frame.getByText(step.text, { exact: true }),
+          frame.getByText(step.text)
+        ];
+        for (const loc of candidates) {
+          const first2 = loc.first();
+          if (await first2.isVisible().catch(() => false)) {
+            await first2.click({ timeout: 5e3 });
+            return;
+          }
         }
       }
+      await sleep(250);
     }
     throw new FduError("NOT_FOUND", `\u9875\u9762\u4E0A\u6CA1\u6709\u627E\u5230\u53EF\u70B9\u51FB\u7684\u300C${step.text}\u300D\u3002`, "\u5148\u7528 `fdu ehall read --url <\u5730\u5740>` \u67E5\u770B\u9875\u9762\u4E0A\u7684 controls\uFF08\u6309\u94AE\u548C Tab \u540D\u79F0\uFF09\u3002");
   }
   if (step.action === "fill") {
-    for (const frame of frames) {
-      const candidates = [
-        frame.getByLabel(step.label),
-        frame.getByPlaceholder(step.label),
-        frame.locator(".el-form-item, .ant-form-item", { hasText: step.label }).locator('input:not([type="hidden"]), textarea')
-      ];
-      for (const loc of candidates) {
-        const first2 = loc.first();
-        if (await first2.isVisible().catch(() => false)) {
-          await first2.fill(step.value, { timeout: 5e3 });
-          return;
+    while (Date.now() < deadline) {
+      const frames = [page.mainFrame(), ...page.frames().filter((f) => f !== page.mainFrame())];
+      for (const frame of frames) {
+        const candidates = [
+          frame.getByLabel(step.label),
+          frame.getByPlaceholder(step.label),
+          frame.locator(".el-form-item, .ant-form-item", { hasText: step.label }).locator('input:not([type="hidden"]), textarea')
+        ];
+        for (const loc of candidates) {
+          const first2 = loc.first();
+          if (await first2.isVisible().catch(() => false)) {
+            await first2.fill(step.value, { timeout: 5e3 });
+            return;
+          }
         }
       }
+      await sleep(250);
     }
     throw new FduError("NOT_FOUND", `\u9875\u9762\u4E0A\u6CA1\u6709\u627E\u5230\u8F93\u5165\u6846\u300C${step.label}\u300D\u3002`, "\u5148\u7528 `fdu ehall read --url <\u5730\u5740>` \u67E5\u770B\u9875\u9762\u4E0A\u7684 controls\u3002");
   }
   if (step.action === "select") {
-    for (const frame of frames) {
-      const native = frame.getByLabel(step.label).first();
-      if (await native.isVisible().catch(() => false)) {
-        const tag = await native.evaluate((el) => el.tagName.toLowerCase()).catch(() => "");
-        if (tag === "select") {
-          await native.selectOption({ label: step.value }).catch(() => native.selectOption(step.value));
-          return;
+    while (Date.now() < deadline) {
+      const frames = [page.mainFrame(), ...page.frames().filter((f) => f !== page.mainFrame())];
+      for (const frame of frames) {
+        const native = frame.getByLabel(step.label).first();
+        if (await native.isVisible().catch(() => false)) {
+          const tag = await native.evaluate((el) => el.tagName.toLowerCase()).catch(() => "");
+          if (tag === "select") {
+            await native.selectOption({ label: step.value }).catch(() => native.selectOption(step.value));
+            return;
+          }
+        }
+        const trigger = frame.locator(".el-form-item, .ant-form-item", { hasText: step.label }).locator(".el-select, .ant-select, input").first();
+        if (await trigger.isVisible().catch(() => false)) {
+          await trigger.click({ timeout: 5e3 });
+          await sleep(300);
+          const opt = page.getByRole("option", { name: step.value }).first();
+          if (await opt.isVisible().catch(() => false)) {
+            await opt.click({ timeout: 5e3 });
+            return;
+          }
+          const fallback = page.getByText(step.value, { exact: true }).last();
+          if (await fallback.isVisible().catch(() => false)) {
+            await fallback.click({ timeout: 5e3 });
+            return;
+          }
         }
       }
-      const trigger = frame.locator(".el-form-item, .ant-form-item", { hasText: step.label }).locator(".el-select, .ant-select, input").first();
-      if (await trigger.isVisible().catch(() => false)) {
-        await trigger.click({ timeout: 5e3 });
-        await sleep(300);
-        const opt = page.getByRole("option", { name: step.value }).first();
-        if (await opt.isVisible().catch(() => false)) {
-          await opt.click({ timeout: 5e3 });
-          return;
-        }
-        const fallback = page.getByText(step.value, { exact: true }).last();
-        if (await fallback.isVisible().catch(() => false)) {
-          await fallback.click({ timeout: 5e3 });
-          return;
-        }
-      }
+      await sleep(250);
     }
     throw new FduError("NOT_FOUND", `\u9875\u9762\u4E0A\u6CA1\u6709\u627E\u5230\u4E0B\u62C9\u9879\u300C${step.label} = ${step.value}\u300D\u3002`);
   }
