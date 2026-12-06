@@ -372,16 +372,22 @@ var Session = class {
     return html;
   }
   /**
-   * 在无界面浏览器里只读打开页面：自动走完统一身份认证跳转，等前端脚本和异步数据加载一小会儿，
-   * 返回最终地址、标题、整页 HTML（含同源 iframe）以及页面加载期间发出的只读 GET JSON 响应。
-   * 停在统一身份认证登录页超过 stuckOnUisMs 时抛出 NeedLoginError。
+   * 在浏览器里打开页面：自动走完统一身份认证跳转，等前端脚本和异步数据加载就绪；
+   * 可选按顺序执行 steps（点击 Tab/按钮、填写表单、选择下拉项）；
+   * handoff=true 时使用有界面浏览器，执行完步骤后把窗口留给用户核对并手动点最终提交。
    */
   async inspectPage(url, opts = {}) {
     if (!this.hasState() && !this.fromBrowser) throw new NeedLoginError(opts.platform ?? "jwfw", void 0, { url });
     const started = Date.now();
     await this.dropBrowserPage();
-    const browser = this.browser ??= await this.launch(true);
-    const context = await browser.newContext({ storageState: await this.state(), proxy: proxyFromEnv(), userAgent: UA, viewport: { width: 1280, height: 900 } });
+    const headless = !opts.handoff;
+    const browser = headless ? this.browser ??= await this.launch(true) : await this.launch(false);
+    const context = await browser.newContext({
+      storageState: await this.state(),
+      proxy: proxyFromEnv(),
+      userAgent: UA,
+      viewport: headless ? { width: 1280, height: 900 } : null
+    });
     const apiResponses = [];
     const maxApi = opts.maxApi ?? 15;
     const pending = [];
@@ -412,65 +418,98 @@ var Session = class {
       const timeoutMs = opts.timeoutMs ?? 25e3;
       const settleMs = opts.waitMs ?? 3e3;
       void page.goto(url, { waitUntil: "domcontentloaded", timeout: timeoutMs }).catch(() => void 0);
-      const deadline = Date.now() + timeoutMs;
-      let onUisSince = 0;
-      let settledSince = 0;
-      let lastUrl = "";
-      let lastTextLen = 0;
-      while (Date.now() < deadline) {
-        await sleep(400);
-        if (page.isClosed()) break;
-        const cur = page.url();
-        if (!cur || cur === "about:blank") continue;
-        if (isUisLoginUrl(cur)) {
-          settledSince = 0;
-          lastUrl = cur;
-          onUisSince ||= Date.now();
-          if (Date.now() - onUisSince > (opts.stuckOnUisMs ?? 6e3)) throw new NeedLoginError(opts.platform ?? "jwfw", void 0, { url });
-          continue;
+      const waitSettled = async (ms, maxWait) => {
+        const deadline = Date.now() + maxWait;
+        let onUisSince = 0;
+        let settledSince = 0;
+        let lastUrl = "";
+        let lastTextLen = 0;
+        while (Date.now() < deadline) {
+          await sleep(400);
+          if (page.isClosed()) break;
+          const cur = page.url();
+          if (!cur || cur === "about:blank") continue;
+          if (isUisLoginUrl(cur)) {
+            settledSince = 0;
+            lastUrl = cur;
+            onUisSince ||= Date.now();
+            if (headless && Date.now() - onUisSince > (opts.stuckOnUisMs ?? 6e3)) throw new NeedLoginError(opts.platform ?? "jwfw", void 0, { url });
+            continue;
+          }
+          onUisSince = 0;
+          if (cur !== lastUrl) {
+            lastUrl = cur;
+            settledSince = 0;
+            loaded = false;
+            continue;
+          }
+          const textLen = await page.evaluate("document.body ? document.body.innerText.trim().length : 0").then((v) => typeof v === "number" ? v : 0).catch(() => -1);
+          if (textLen < 0) {
+            settledSince = 0;
+            continue;
+          }
+          if (textLen !== lastTextLen) {
+            lastTextLen = textLen;
+            if (textLen > 0) settledSince = Date.now();
+            continue;
+          }
+          if (!loaded && textLen === 0) continue;
+          settledSince ||= Date.now();
+          if (Date.now() - settledSince >= ms) break;
         }
-        onUisSince = 0;
-        if (cur !== lastUrl) {
-          lastUrl = cur;
-          settledSince = 0;
-          loaded = false;
-          continue;
-        }
-        const textLen = await page.evaluate("document.body ? document.body.innerText.trim().length : 0").then((v) => typeof v === "number" ? v : 0).catch(() => -1);
-        if (textLen < 0) {
-          settledSince = 0;
-          continue;
-        }
-        if (textLen !== lastTextLen) {
-          lastTextLen = textLen;
-          if (textLen > 0) settledSince = Date.now();
-          continue;
-        }
-        if (!loaded && textLen === 0) continue;
-        settledSince ||= Date.now();
-        if (Date.now() - settledSince >= settleMs) break;
+      };
+      await waitSettled(opts.steps?.length ? Math.min(settleMs, 2e3) : settleMs, timeoutMs);
+      if (isUisLoginUrl(page.url())) throw new NeedLoginError(opts.platform ?? "jwfw", void 0, { url });
+      const executed = [];
+      for (const step of opts.steps ?? []) {
+        await runPageStep(page, step);
+        executed.push(
+          step.action === "click" ? `click:${step.text}` : step.action === "fill" ? `fill:${step.label}` : step.action === "select" ? `select:${step.label}=${step.value}` : `wait:${step.seconds ?? 2}s`
+        );
+        await sleep(350);
+      }
+      if (opts.steps?.length) await waitSettled(settleMs, Math.min(timeoutMs, 15e3));
+      if (opts.handoff && !page.isClosed()) {
+        opts.onHandoff?.("\u5DF2\u5728\u6D4F\u89C8\u5668\u91CC\u6253\u5F00\u9875\u9762\u5E76\u6267\u884C\u9884\u586B\u6B65\u9AA4\uFF1A\u8BF7\u6838\u5BF9\u5185\u5BB9\u540E\u624B\u52A8\u70B9\u51FB\u63D0\u4EA4\uFF0C\u5B8C\u6210\u540E\u5173\u6389\u6D4F\u89C8\u5668\u7A97\u53E3\u5373\u53EF\uFF08\u6700\u957F\u7B49\u5F85 5 \u5206\u949F\uFF09\u3002");
+        let timer;
+        await Promise.race([
+          new Promise((resolve3) => {
+            context.on("close", () => resolve3());
+            browser.on("disconnected", () => resolve3());
+            page.on("close", () => resolve3());
+          }),
+          new Promise((resolve3) => {
+            timer = setTimeout(resolve3, 3e5);
+          })
+        ]);
+        clearTimeout(timer);
       }
       await Promise.all(pending);
-      const finalUrl = page.url() || url;
+      const finalUrl = (!page.isClosed() ? page.url() : "") || url;
       if (isUisLoginUrl(finalUrl)) throw new NeedLoginError(opts.platform ?? "jwfw", void 0, { url });
-      const title = await page.title().catch(() => "");
-      const html = await page.evaluate(`(() => {
-        const parts = [document.documentElement.outerHTML];
-        for (const f of document.querySelectorAll('iframe')) { try { if (f.contentDocument) parts.push(f.contentDocument.documentElement.outerHTML); } catch {} }
-        return parts.join('\\n');
-      })()`).then((v) => String(v ?? "")).catch(() => "");
-      const state = await context.storageState();
-      const old = this.ctx;
-      this.ctx = await request.newContext({ storageState: state, userAgent: UA, timeout: 2e4, proxy: proxyFromEnv() });
-      if (old) setTimeout(() => {
-        void old.dispose().catch(() => void 0);
-      }, 3e4).unref();
-      this.dirty = true;
-      this.fromBrowser = true;
-      debugTime("\u53EA\u8BFB\u6253\u5F00\u9875\u9762", url, started);
-      return { url: finalUrl, title, html, apiResponses };
+      const title = !page.isClosed() ? await page.title().catch(() => "") : "";
+      const html = !page.isClosed() ? await page.evaluate(`(() => {
+            const parts = [document.documentElement.outerHTML];
+            for (const f of document.querySelectorAll('iframe')) { try { if (f.contentDocument) parts.push(f.contentDocument.documentElement.outerHTML); } catch {} }
+            return parts.join('\\n');
+          })()`).then((v) => String(v ?? "")).catch(() => "") : "";
+      if (browser.isConnected()) {
+        const state = await context.storageState().catch(() => void 0);
+        if (state) {
+          const old = this.ctx;
+          this.ctx = await request.newContext({ storageState: state, userAgent: UA, timeout: 2e4, proxy: proxyFromEnv() });
+          if (old) setTimeout(() => {
+            void old.dispose().catch(() => void 0);
+          }, 3e4).unref();
+          this.dirty = true;
+          this.fromBrowser = true;
+        }
+      }
+      debugTime(opts.steps?.length ? "\u9875\u9762\u4EA4\u4E92" : "\u53EA\u8BFB\u6253\u5F00\u9875\u9762", url, started);
+      return { url: finalUrl, title, html, apiResponses, ...executed.length ? { executed } : {} };
     } finally {
       await context.close().catch(() => void 0);
+      if (!headless) await browser.close().catch(() => void 0);
     }
   }
   /** 校内系统的读取接口（给各服务模块用） */
@@ -574,6 +613,77 @@ var Session = class {
     this.browser = void 0;
   }
 };
+async function runPageStep(page, step) {
+  if (step.action === "wait") {
+    await sleep(Math.min(Math.max(step.seconds ?? 2, 0.5), 10) * 1e3);
+    return;
+  }
+  const frames = [page.mainFrame(), ...page.frames().filter((f) => f !== page.mainFrame())];
+  if (step.action === "click") {
+    for (const frame of frames) {
+      const candidates = [
+        frame.getByRole("tab", { name: step.text, exact: true }),
+        frame.getByRole("button", { name: step.text, exact: true }),
+        frame.getByRole("link", { name: step.text, exact: true }),
+        frame.getByText(step.text, { exact: true }),
+        frame.getByText(step.text)
+      ];
+      for (const loc of candidates) {
+        const first2 = loc.first();
+        if (await first2.isVisible().catch(() => false)) {
+          await first2.click({ timeout: 5e3 });
+          return;
+        }
+      }
+    }
+    throw new FduError("NOT_FOUND", `\u9875\u9762\u4E0A\u6CA1\u6709\u627E\u5230\u53EF\u70B9\u51FB\u7684\u300C${step.text}\u300D\u3002`, "\u5148\u7528 `fdu ehall read --url <\u5730\u5740>` \u67E5\u770B\u9875\u9762\u4E0A\u7684 controls\uFF08\u6309\u94AE\u548C Tab \u540D\u79F0\uFF09\u3002");
+  }
+  if (step.action === "fill") {
+    for (const frame of frames) {
+      const candidates = [
+        frame.getByLabel(step.label),
+        frame.getByPlaceholder(step.label),
+        frame.locator(".el-form-item, .ant-form-item", { hasText: step.label }).locator('input:not([type="hidden"]), textarea')
+      ];
+      for (const loc of candidates) {
+        const first2 = loc.first();
+        if (await first2.isVisible().catch(() => false)) {
+          await first2.fill(step.value, { timeout: 5e3 });
+          return;
+        }
+      }
+    }
+    throw new FduError("NOT_FOUND", `\u9875\u9762\u4E0A\u6CA1\u6709\u627E\u5230\u8F93\u5165\u6846\u300C${step.label}\u300D\u3002`, "\u5148\u7528 `fdu ehall read --url <\u5730\u5740>` \u67E5\u770B\u9875\u9762\u4E0A\u7684 controls\u3002");
+  }
+  if (step.action === "select") {
+    for (const frame of frames) {
+      const native = frame.getByLabel(step.label).first();
+      if (await native.isVisible().catch(() => false)) {
+        const tag = await native.evaluate((el) => el.tagName.toLowerCase()).catch(() => "");
+        if (tag === "select") {
+          await native.selectOption({ label: step.value }).catch(() => native.selectOption(step.value));
+          return;
+        }
+      }
+      const trigger = frame.locator(".el-form-item, .ant-form-item", { hasText: step.label }).locator(".el-select, .ant-select, input").first();
+      if (await trigger.isVisible().catch(() => false)) {
+        await trigger.click({ timeout: 5e3 });
+        await sleep(300);
+        const opt = page.getByRole("option", { name: step.value }).first();
+        if (await opt.isVisible().catch(() => false)) {
+          await opt.click({ timeout: 5e3 });
+          return;
+        }
+        const fallback = page.getByText(step.value, { exact: true }).last();
+        if (await fallback.isVisible().catch(() => false)) {
+          await fallback.click({ timeout: 5e3 });
+          return;
+        }
+      }
+    }
+    throw new FduError("NOT_FOUND", `\u9875\u9762\u4E0A\u6CA1\u6709\u627E\u5230\u4E0B\u62C9\u9879\u300C${step.label} = ${step.value}\u300D\u3002`);
+  }
+}
 
 // src/core/store.ts
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -3878,7 +3988,8 @@ async function searchEhallApps(reader, opts = {}) {
 import { load as load6 } from "cheerio";
 var FUDAN_HOST = (h) => h === "fudan.edu.cn" || h.endsWith(".fudan.edu.cn");
 var CAMPUS_IP = (h) => /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
-var SECRET_KEY = /(?:^|_|-)(?:token|secret|password|passwd|cookie|session|ticket|csrf|auth)(?:$|_|-)/i;
+var SECRET_KEY = /token|secret|password|passwd|cookie|session|sesctx|ticket|csrf|authkey|apikey/i;
+var DANGEROUS_CLICK = /提交|确认|删除|退选|退课|支付|付款|缴费|注销|撤销|放弃|保存|申请提交|立即预约|预约提交|submit|delete|confirm|pay/i;
 function resolveCampusUrl(raw, opts = {}) {
   let u;
   try {
@@ -3891,12 +4002,12 @@ function resolveCampusUrl(raw, opts = {}) {
   if (u.hostname === WEBVPN_HOST) return { targetUrl: u.href, viaWebvpn: true };
   if (opts.webvpn) {
     if (!FUDAN_HOST(u.hostname) && !CAMPUS_IP(u.hostname)) {
-      throw new FduError("BAD_ARGS", "\u53EA\u80FD\u8BFB\u53D6\u590D\u65E6\u7F51\u7AD9\uFF08*.fudan.edu.cn\uFF09\u6216\u6821\u56ED\u5185\u7F51\uFF0810.x.x.x\uFF09\u9875\u9762\u3002");
+      throw new FduError("BAD_ARGS", "\u53EA\u80FD\u8BBF\u95EE\u590D\u65E6\u7F51\u7AD9\uFF08*.fudan.edu.cn\uFF09\u6216\u6821\u56ED\u5185\u7F51\uFF0810.x.x.x\uFF09\u9875\u9762\u3002");
     }
     return { targetUrl: toWebvpnUrl(u.href), viaWebvpn: true };
   }
   if (!FUDAN_HOST(u.hostname)) {
-    throw new FduError("BAD_ARGS", "\u53EA\u80FD\u8BFB\u53D6\u590D\u65E6\u7F51\u7AD9\uFF08*.fudan.edu.cn\uFF09\u4E0A\u7684\u9875\u9762\u3002", "\u5982\u679C\u8FD9\u662F\u6821\u56ED\u5185\u7F51\u5730\u5740\uFF0810.x.x.x\uFF09\uFF0C\u52A0\u4E0A --webvpn\u3002");
+    throw new FduError("BAD_ARGS", "\u53EA\u80FD\u8BBF\u95EE\u590D\u65E6\u7F51\u7AD9\uFF08*.fudan.edu.cn\uFF09\u4E0A\u7684\u9875\u9762\u3002", "\u5982\u679C\u8FD9\u662F\u6821\u56ED\u5185\u7F51\u5730\u5740\uFF0810.x.x.x\uFF09\uFF0C\u52A0\u4E0A --webvpn\u3002");
   }
   return { targetUrl: u.href, viaWebvpn: false };
 }
@@ -3955,6 +4066,40 @@ function extractPage(snapshot, opts = {}) {
     const rows = firstIsHeader ? allRows.slice(1, 100) : allRows.slice(0, 100);
     if (headers.length + rows.length >= 2) tables.push({ headers, rows });
   });
+  const controls = [];
+  const seenCtrl = /* @__PURE__ */ new Set();
+  const addCtrl = (c) => {
+    if (controls.length >= 40 || !c.label) return;
+    const key = `${c.kind}:${c.label}`;
+    if (seenCtrl.has(key)) return;
+    seenCtrl.add(key);
+    controls.push(c);
+  };
+  $('[role="tab"], .el-tabs__item, .ant-tabs-tab').each((_, el) => {
+    addCtrl({ kind: "tab", label: cleanLine($(el).text()).slice(0, 40) });
+  });
+  $('button, [role="button"], input[type="button"], input[type="submit"]').each((_, el) => {
+    const label = cleanLine($(el).text() || $(el).attr("value") || $(el).attr("aria-label") || "").slice(0, 40);
+    addCtrl({ kind: "button", label });
+  });
+  $('input:not([type="hidden"]):not([type="button"]):not([type="submit"]), textarea, select').each((_, el) => {
+    const tag = el.tagName.toLowerCase();
+    const id = $(el).attr("id");
+    const forLabel = id ? cleanLine($(`label[for="${id}"]`).first().text()) : "";
+    const parentLabel = cleanLine($(el).closest("label, .el-form-item, .ant-form-item").find("label, .el-form-item__label, .ant-form-item-label").first().text());
+    const label = (forLabel || parentLabel || cleanLine($(el).attr("placeholder") || $(el).attr("aria-label") || $(el).attr("name") || "")).slice(0, 50);
+    if (!label) return;
+    if (tag === "select") {
+      const options = $(el).find("option").map((_i, o) => cleanLine($(o).text())).get().filter(Boolean).slice(0, 15);
+      addCtrl({ kind: "select", label, ...options.length ? { options } : {} });
+    } else if (tag === "textarea") {
+      addCtrl({ kind: "textarea", label });
+    } else {
+      const type = $(el).attr("type") || "text";
+      if (type === "password") return;
+      addCtrl({ kind: "input", label, type });
+    }
+  });
   const seenLinks = /* @__PURE__ */ new Set();
   const links = [];
   const baseHref = snapshot.url.split("#")[0];
@@ -4000,12 +4145,33 @@ function extractPage(snapshot, opts = {}) {
     text: text2,
     ...truncated ? { truncated: true } : {},
     tables,
+    ...controls.length ? { controls } : {},
     links,
     ...apiData.length ? { apiData } : {}
   };
 }
 
 // src/ops/ehall.ts
+var StepSchema = z5.discriminatedUnion("action", [
+  z5.object({ action: z5.literal("click"), text: z5.string().min(1).max(80) }),
+  z5.object({ action: z5.literal("fill"), label: z5.string().min(1).max(80), value: z5.string().max(4e3) }),
+  z5.object({ action: z5.literal("select"), label: z5.string().min(1).max(80), value: z5.string().min(1).max(200) }),
+  z5.object({ action: z5.literal("wait"), seconds: z5.number().min(0.5).max(10).optional() })
+]);
+function parseSteps(raw) {
+  if (!raw?.trim()) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new FduError("BAD_ARGS", "--steps \u5FC5\u987B\u662F\u5408\u6CD5\u7684 JSON \u6570\u7EC4\u3002", `\u793A\u4F8B\uFF1A--steps '[{"action":"click","text":"\u6211\u7684\u7533\u8BF7"}]'`);
+  }
+  const checked = z5.array(StepSchema).max(20).safeParse(parsed);
+  if (!checked.success) {
+    throw new FduError("BAD_ARGS", `\u4EA4\u4E92\u6B65\u9AA4\u683C\u5F0F\u4E0D\u5BF9\uFF1A${checked.error.issues[0]?.message ?? "\u8BF7\u68C0\u67E5\u5B57\u6BB5"}`, '\u6BCF\u6B65\u652F\u6301 {"action":"click","text":"..."}\u3001{"action":"fill","label":"...","value":"..."}\u3001{"action":"select","label":"...","value":"..."}\u3001{"action":"wait","seconds":2}\u3002');
+  }
+  return checked.data;
+}
 var EHALL_OPS = [
   op({
     name: "ehall.apps",
@@ -4032,25 +4198,91 @@ var EHALL_OPS = [
   }),
   op({
     name: "ehall.read",
-    summary: "\u901A\u7528\u53EA\u8BFB\u9875\u9762\u8BFB\u53D6\uFF1A\u7528\u590D\u65E6\u8D26\u53F7\u4F1A\u8BDD\u5728\u65E0\u754C\u9762\u6D4F\u89C8\u5668\u91CC\u6253\u5F00\u4EFB\u610F\u590D\u65E6\u6821\u5185\u9875\u9762\uFF08*.fudan.edu.cn\uFF0C\u6216\u52A0 --webvpn \u8BBF\u95EE\u6821\u56ED\u5185\u7F51\uFF09\uFF0C\u63D0\u53D6\u6807\u9898\u3001\u6B63\u6587\u3001\u8868\u683C\u3001\u7AD9\u5185\u94FE\u63A5\u4EE5\u53CA\u9875\u9762\u52A0\u8F7D\u5230\u7684\u53EA\u8BFB GET JSON \u6570\u636E\u3002\u53EA\u770B\uFF0C\u4E0D\u70B9\u51FB\u3001\u4E0D\u63D0\u4EA4\u3002",
+    summary: "\u901A\u7528\u53EA\u8BFB\u9875\u9762\u8BFB\u53D6\uFF1A\u7528\u590D\u65E6\u8D26\u53F7\u4F1A\u8BDD\u5728\u65E0\u754C\u9762\u6D4F\u89C8\u5668\u91CC\u6253\u5F00\u4EFB\u610F\u590D\u65E6\u6821\u5185\u9875\u9762\uFF08*.fudan.edu.cn\uFF0C\u6216\u52A0 --webvpn \u8BBF\u95EE\u6821\u56ED\u5185\u7F51\uFF09\uFF0C\u53EF\u9009\u7528 --click \u5207\u6362 Tab / \u7FFB\u9875\uFF0C\u63D0\u53D6\u6807\u9898\u3001\u6B63\u6587\u3001\u8868\u683C\u3001\u53EF\u4EA4\u4E92\u63A7\u4EF6\uFF08controls\uFF09\u3001\u7AD9\u5185\u94FE\u63A5\u4EE5\u53CA\u8131\u654F\u540E\u7684 JSON \u6570\u636E\u3002\u53EA\u8BFB\uFF0C\u7981\u6B62\u70B9\u51FB\u63D0\u4EA4/\u5220\u9664/\u652F\u4ED8\u7C7B\u6309\u94AE\u3002",
     login: "uis",
     effect: "read",
     sensitive: true,
     params: {
       url: z5.string().url().describe("\u8981\u8BFB\u53D6\u7684\u590D\u65E6\u6821\u5185\u9875\u9762\u5730\u5740\uFF08\u5982 ehall.apps \u8FD4\u56DE\u7684\u94FE\u63A5\uFF09"),
+      click: z5.string().optional().describe("\u6253\u5F00\u540E\u4F9D\u6B21\u70B9\u51FB\u7684\u53EA\u8BFB Tab \u6216\u5BFC\u822A\u6587\u5B57\uFF08\u591A\u4E2A\u7528\u9017\u53F7\u5206\u5F00\uFF09\uFF0C\u5982\u300C\u6211\u7684\u7533\u8BF7\u300D\uFF1B\u7981\u6B62\u70B9\u63D0\u4EA4/\u786E\u8BA4/\u5220\u9664/\u652F\u4ED8\u7C7B\u6309\u94AE"),
       webvpn: flag("\u7ECF WebVPN \u8BBF\u95EE\uFF08\u6821\u5916\u8BBF\u95EE\u7EAF\u5185\u7F51\u6216 10.x.x.x \u5730\u5740\u65F6\u4F7F\u7528\uFF09"),
       wait: int("\u7B49\u9875\u9762\u5F02\u6B65\u6570\u636E\u52A0\u8F7D\u51E0\u79D2\uFF0C\u9ED8\u8BA4 3", 1, 15),
       maxChars: int("\u6B63\u6587\u6700\u591A\u8FD4\u56DE\u591A\u5C11\u5B57\uFF0C\u9ED8\u8BA4 20000", 1e3, 1e5)
     },
-    examples: ["fdu ehall read --url https://ehall.fudan.edu.cn/...", "fdu ehall read --url http://10.64.130.6/day.asp?b=H2 --webvpn"],
+    examples: ['fdu ehall read --url https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp --click "\u6211\u7684\u7533\u8BF7"', "fdu ehall read --url http://10.64.130.6/day.asp?b=H2 --webvpn"],
     async run(ctx, a) {
       const { targetUrl, viaWebvpn } = resolveCampusUrl(a.url, { webvpn: a.webvpn });
+      const clicks = (a.click ?? "").split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+      const dangerous = clicks.find((c) => DANGEROUS_CLICK.test(c));
+      if (dangerous) {
+        throw new FduError("BAD_ARGS", `ehall.read \u53EA\u5141\u8BB8\u53EA\u8BFB\u5BFC\u822A\uFF0C\u4E0D\u5141\u8BB8\u70B9\u51FB\u300C${dangerous}\u300D\u3002`, "\u9700\u8981\u6267\u884C\u586B\u5199\u6216\u63D0\u4EA4\u7B49\u5199\u5165\u64CD\u4F5C\u65F6\uFF0C\u5148\u5411\u7528\u6237\u786E\u8BA4\uFF0C\u518D\u4F7F\u7528 `fdu ehall act`\u3002");
+      }
       if (viaWebvpn) await ensureWebvpn(ctx.session);
-      const snap = await ctx.session.inspectPage(targetUrl, { waitMs: (a.wait ?? 3) * 1e3, timeoutMs: 3e4, platform: "jwfw" });
+      const snap = await ctx.session.inspectPage(targetUrl, {
+        waitMs: (a.wait ?? 3) * 1e3,
+        timeoutMs: 3e4,
+        platform: "jwfw",
+        steps: clicks.map((text2) => ({ action: "click", text: text2 }))
+      });
       if (!isAllowedCampusUrl(snap.url)) {
         throw new FduError("BAD_ARGS", "\u8FD9\u4E2A\u94FE\u63A5\u8DF3\u8F6C\u5230\u4E86\u590D\u65E6\u4EE5\u5916\u7684\u7F51\u7AD9\uFF0C\u5DF2\u505C\u6B62\u8BFB\u53D6\u3002");
       }
-      return extractPage(snap, { maxChars: a.maxChars ?? 2e4 });
+      return { ...extractPage(snap, { maxChars: a.maxChars ?? 2e4 }), ...snap.executed ? { executed: snap.executed } : {} };
+    }
+  }),
+  op({
+    name: "ehall.act",
+    summary: "\u5728\u590D\u65E6\u6821\u5185\u9875\u9762\uFF08*.fudan.edu.cn\uFF09\u6267\u884C\u771F\u5B9E\u4EA4\u4E92\u6216\u5199\u5165\u64CD\u4F5C\uFF08\u70B9\u51FB\u3001\u586B\u5199\u8868\u5355\u3001\u9009\u62E9\u4E0B\u62C9\u9879\uFF09\uFF1A\u652F\u6301\u76F4\u63A5\u6267\u884C\uFF0C\u4E5F\u652F\u6301 --handoff \u6253\u5F00\u53EF\u89C1\u6D4F\u89C8\u5668\u9884\u586B\u540E\u4EA4\u7531\u7528\u6237\u4EBA\u5DE5\u6838\u5BF9\u63D0\u4EA4\u3002AI \u8C03\u7528\u524D\u5FC5\u987B\u5148\u5411\u7528\u6237\u8BF4\u660E\u76EE\u6807\u9875\u9762\u548C\u6BCF\u4E00\u6B65\u64CD\u4F5C\uFF0C\u83B7\u5F97\u660E\u786E\u8BB8\u53EF\u540E\u518D\u8C03\u7528\u3002",
+    login: "uis",
+    effect: "remote-write",
+    sensitive: true,
+    cache: false,
+    params: {
+      url: z5.string().url().describe("\u590D\u65E6\u6821\u5185\u9875\u9762\u5730\u5740\uFF08\u4EC5\u5141\u8BB8 *.fudan.edu.cn\uFF0C\u6216\u52A0 --webvpn \u8BBF\u95EE 10.x.x.x\uFF09"),
+      steps: z5.preprocess((v) => typeof v === "string" || v === void 0 ? v : JSON.stringify(v), z5.string().optional()).describe('JSON \u6570\u7EC4\u683C\u5F0F\u7684\u4EA4\u4E92\u6B65\u9AA4\uFF1A[{"action":"click","text":"..."},{"action":"fill","label":"...","value":"..."},{"action":"select","label":"...","value":"..."},{"action":"wait","seconds":2}]'),
+      handoff: flag("\u6253\u5F00\u53EF\u89C1\u6D4F\u89C8\u5668\u6267\u884C\u4E0A\u8FF0\u6B65\u9AA4\u540E\u505C\u4F4F\uFF0C\u7559\u7ED9\u4F60\u6838\u5BF9\u5E76\u624B\u52A8\u70B9\u6700\u7EC8\u63D0\u4EA4\uFF08\u5173\u6389\u7A97\u53E3\u540E\u7ED3\u675F\uFF09"),
+      confirm: flag("\u547D\u4EE4\u884C\u91CC\u786E\u8BA4\u6267\u884C\u5199\u5165\u4EA4\u4E92\uFF08\u4E0D\u52A0 --handoff \u65F6\u9700\u8981\uFF1BMCP \u8C03\u7528\u524D\u7531 AI \u5148\u5F81\u5F97\u7528\u6237\u8BB8\u53EF\uFF09"),
+      webvpn: flag("\u7ECF WebVPN \u8BBF\u95EE\uFF08\u6821\u5916\u8BBF\u95EE\u7EAF\u5185\u7F51\u6216 10.x.x.x \u5730\u5740\u65F6\u4F7F\u7528\uFF09"),
+      wait: int("\u6267\u884C\u5B8C\u6B65\u9AA4\u540E\u7B49\u9875\u9762\u66F4\u65B0\u51E0\u79D2\uFF0C\u9ED8\u8BA4 2", 1, 15),
+      maxChars: int("\u6B63\u6587\u6700\u591A\u8FD4\u56DE\u591A\u5C11\u5B57\uFF0C\u9ED8\u8BA4 20000", 1e3, 1e5)
+    },
+    examples: [
+      `fdu ehall act --url https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp --steps '[{"action":"click","text":"\u6211\u7684\u7533\u8BF7"}]' --confirm`,
+      "fdu ehall act --url https://workflow1.fudan.edu.cn/v2/site/appGroup?id=5 --handoff"
+    ],
+    async run(ctx, a) {
+      const { targetUrl, viaWebvpn } = resolveCampusUrl(a.url, { webvpn: a.webvpn });
+      const steps = parseSteps(a.steps);
+      if (!a.handoff && !steps.length) {
+        throw new FduError("BAD_ARGS", "\u6CA1\u6709\u63D0\u4F9B --steps\uFF0C\u4E5F\u6CA1\u6709\u52A0 --handoff\u3002", "\u4F20 --steps \u6267\u884C\u4EA4\u4E92\u6B65\u9AA4\uFF0C\u6216\u52A0 --handoff \u6253\u5F00\u53EF\u89C1\u6D4F\u89C8\u5668\u4EBA\u5DE5\u64CD\u4F5C\u3002");
+      }
+      if (!ctx.mcp && !a.handoff && !a.confirm) {
+        if (!ctx.prompt) {
+          throw new FduError("PERMISSION", "\u6267\u884C\u5B66\u6821\u7CFB\u7EDF\u5199\u5165\u4EA4\u4E92\u524D\u9700\u8981\u660E\u786E\u786E\u8BA4\u3002", "\u786E\u8BA4\u6B65\u9AA4\u65E0\u8BEF\u540E\u52A0\u4E0A --confirm\uFF0C\u6216\u52A0 --handoff \u5728\u53EF\u89C1\u6D4F\u89C8\u5668\u91CC\u4EBA\u5DE5\u6838\u5BF9\u540E\u63D0\u4EA4\u3002");
+        }
+        ctx.log(`\u5373\u5C06\u8BBF\u95EE\uFF1A${targetUrl}`);
+        ctx.log(`\u8BA1\u5212\u6267\u884C\u6B65\u9AA4\uFF1A
+${steps.map((s, i) => `  ${i + 1}. ${JSON.stringify(s)}`).join("\n")}`);
+        const ans = (await ctx.prompt("\u786E\u8BA4\u6267\u884C\u4EE5\u4E0A\u4EA4\u4E92\u64CD\u4F5C\uFF1F\u8F93\u5165 y \u786E\u8BA4\uFF0C\u5176\u4ED6\u53D6\u6D88\uFF1A")).trim().toLowerCase();
+        if (ans !== "y" && ans !== "yes") throw new FduError("PERMISSION", "\u5DF2\u53D6\u6D88\u64CD\u4F5C\u3002");
+      }
+      if (viaWebvpn) await ensureWebvpn(ctx.session);
+      const snap = await ctx.session.inspectPage(targetUrl, {
+        waitMs: (a.wait ?? 2) * 1e3,
+        timeoutMs: 3e4,
+        platform: "jwfw",
+        steps,
+        handoff: a.handoff,
+        onHandoff: ctx.log
+      });
+      if (!isAllowedCampusUrl(snap.url)) {
+        throw new FduError("BAD_ARGS", "\u9875\u9762\u8DF3\u8F6C\u5230\u4E86\u590D\u65E6\u4EE5\u5916\u7684\u7F51\u7AD9\uFF0C\u5DF2\u505C\u6B62\u3002");
+      }
+      return {
+        ...extractPage(snap, { maxChars: a.maxChars ?? 2e4 }),
+        executed: snap.executed ?? [],
+        handoff: Boolean(a.handoff)
+      };
     }
   })
 ];
@@ -5762,7 +5994,8 @@ function toolDescription(op2) {
     op2.summary,
     LOGIN_NOTE[op2.login],
     op2.sensitive ? "\u8FD4\u56DE\u7684\u662F\u9690\u79C1\u6570\u636E\uFF08\u6210\u7EE9 / \u90AE\u4EF6\u7B49\uFF09\uFF1A\u53EA\u7528\u6765\u56DE\u7B54\u7528\u6237\u672C\u4EBA\u7684\u95EE\u9898\uFF0C\u4E0D\u8981\u5199\u8FDB\u4EE3\u7801\u4ED3\u5E93\u3001\u63D0\u4EA4\u4FE1\u606F\u6216\u53D1\u7ED9\u522B\u4EBA\u3002" : "",
-    op2.effect === "local-write" ? "\u4F1A\u5728\u672C\u673A\u5199\u6587\u4EF6\uFF08\u4E0D\u8986\u76D6\u5DF2\u6709\u6587\u4EF6\uFF09\u3002" : ""
+    op2.effect === "local-write" ? "\u4F1A\u5728\u672C\u673A\u5199\u6587\u4EF6\uFF08\u4E0D\u8986\u76D6\u5DF2\u6709\u6587\u4EF6\uFF09\u3002" : "",
+    op2.effect === "remote-write" ? "\u4F1A\u5728\u5B66\u6821\u7CFB\u7EDF\u9875\u9762\u6267\u884C\u4EA4\u4E92\u6216\u5199\u5165\u64CD\u4F5C\uFF1A\u8C03\u7528\u524D\u5FC5\u987B\u5148\u5411\u7528\u6237\u6E05\u695A\u8BF4\u660E\u76EE\u6807\u9875\u9762\u548C\u6BCF\u4E00\u6B65\u8981\u6267\u884C\u7684\u64CD\u4F5C\uFF0C\u83B7\u5F97\u7528\u6237\u660E\u786E\u8BB8\u53EF\u540E\u518D\u8C03\u7528\u3002" : ""
   ].filter(Boolean).join("\n");
 }
 function matchOnly(op2, only) {
@@ -5782,10 +6015,11 @@ function buildServer(session, store, opts = {}) {
   };
   for (const op2 of OPS) {
     if (op2.mcp === false || !matchOnly(op2, opts.only)) continue;
+    if (opts.readOnly && op2.effect === "remote-write") continue;
     server.registerTool(op2.name.replace(".", "_"), {
       description: toolDescription(op2),
       inputSchema: mcpShape(op2),
-      annotations: { readOnlyHint: op2.effect === "read", destructiveHint: false, openWorldHint: true }
+      annotations: { readOnlyHint: op2.effect === "read", destructiveHint: op2.effect === "remote-write", openWorldHint: true }
     }, async (args) => {
       const ctx = { store, session, log: (m) => process.stderr.write(`${m}
 `), cwd: process.cwd(), now: () => Date.now(), cache: new Cache(store), relogin: (e) => autoLogin(ctx, e), waitMs: MCP_LOGIN_WAIT_MS, mcp: true };
@@ -5806,7 +6040,7 @@ function buildServer(session, store, opts = {}) {
 async function serveMcp(opts = {}) {
   const store = new Store(opts.profile);
   const session = new Session(store, { browserPath: opts.browser });
-  const server = buildServer(session, store, { only: opts.only });
+  const server = buildServer(session, store, { only: opts.only, readOnly: opts.readOnly });
   const shutdown = async () => {
     await session.close();
     process.exit(0);
@@ -5832,7 +6066,7 @@ var GROUPS = [
   { id: "canteen", name: "\u98DF\u5802", desc: "\u5404\u98DF\u5802\u73B0\u5728\u7684\u5C31\u9910\u4EBA\u6570" },
   { id: "bus", name: "\u6821\u8F66", desc: "\u6821\u533A\u95F4\u6821\u8F66\u65F6\u523B\u8868" },
   { id: "dorm", name: "\u5BBF\u820D", desc: "\u5269\u4F59\u7535\u91CF" },
-  { id: "ehall", name: "\u7F51\u4E0A\u529E\u4E8B\u4E0E\u6821\u5185\u9875\u9762", desc: "\u641C\u7D22 ehall \u670D\u52A1\u5927\u5385\u5E94\u7528\uFF0C\u53EA\u8BFB\u6253\u5F00\u4EFB\u610F\u590D\u65E6\u6821\u5185\u9875\u9762" },
+  { id: "ehall", name: "\u7F51\u4E0A\u529E\u4E8B\u4E0E\u6821\u5185\u9875\u9762", desc: "\u641C\u7D22 ehall \u670D\u52A1\u5927\u5385\u5E94\u7528\uFF0C\u8BFB\u53D6\u6216\u7ECF\u8BB8\u53EF\u540E\u4EA4\u4E92\u64CD\u4F5C\u4EFB\u610F\u590D\u65E6\u6821\u5185\u9875\u9762" },
   { id: "hole", name: "\u6811\u6D1E", desc: "\u641C\u7D22\u548C\u9605\u8BFB\u6811\u6D1E\u5E16\u5B50\uFF08\u9700\u8981\u6811\u6D1E\u8D26\u53F7\uFF09" },
   { id: "danke", name: "\u86CB\u58F3\u8BFE\u8BC4", desc: "\u8BFE\u7A0B\u8BC4\u4EF7\uFF08\u9700\u8981\u6811\u6D1E\u8D26\u53F7\uFF09" },
   { id: "mail", name: "\u5B66\u751F\u90AE\u7BB1", desc: "\u6536\u4EF6\u7BB1\uFF08IMAP \u53EA\u8BFB\uFF0C\u9700\u8981\u5BA2\u6237\u7AEF\u4E13\u7528\u5BC6\u7801\uFF09" },
@@ -5917,6 +6151,7 @@ function helpOp(op2) {
   const lines = [command(op2), "", op2.summary, "", `\u767B\u5F55\uFF1A${LOGIN[op2.login]}`];
   if (op2.sensitive) lines.push("\u9690\u79C1\uFF1A\u8FD4\u56DE\u6210\u7EE9 / \u6D88\u8D39 / \u501F\u9605 / \u90AE\u4EF6\u7B49\u9690\u79C1\u6570\u636E\uFF0C\u53EA\u7528\u6765\u56DE\u7B54\u4F60\u672C\u4EBA\u7684\u95EE\u9898");
   if (op2.effect === "local-write") lines.push("\u4F1A\u5728\u672C\u673A\u5199\u6587\u4EF6\uFF08\u4E0D\u8986\u76D6\u5DF2\u6709\u6587\u4EF6\uFF09");
+  if (op2.effect === "remote-write") lines.push("\u4F1A\u5411\u5B66\u6821\u7CFB\u7EDF\u6267\u884C\u4EA4\u4E92 / \u5199\u5165\u64CD\u4F5C\uFF08\u9700\u7528\u6237\u660E\u786E\u8BB8\u53EF\uFF0C\u6216\u52A0 --handoff \u5728\u7A97\u53E3\u91CC\u4EBA\u5DE5\u786E\u8BA4\uFF09");
   lines.push(op2.mcp === false ? "MCP\uFF1A\u4E0D\u63D0\u4F9B\uFF08\u9700\u8981\u5728\u7EC8\u7AEF\u91CC\u64CD\u4F5C\uFF09" : `MCP \u5DE5\u5177\uFF1A${d.mcpTool}`);
   if (d.params.length) {
     lines.push("", "\u53C2\u6570\uFF1A");
@@ -6066,7 +6301,7 @@ async function main(argv) {
   const browser = typeof flags.browser === "string" ? flags.browser : void 0;
   const only = typeof flags.only === "string" ? flags.only.split(/[,，\s]+/).filter(Boolean) : void 0;
   if (first2 === "mcp") {
-    await serveMcp({ profile, browser, only });
+    await serveMcp({ profile, browser, only, readOnly: flags["read-only"] === true || flags["read-only"] === "true" });
     return -1;
   }
   if (first2 === "services") {

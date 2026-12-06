@@ -13,7 +13,7 @@ export const GROUPS: { id: string; name: string; desc: string }[] = [
   { id: 'canteen', name: '食堂', desc: '各食堂现在的就餐人数' },
   { id: 'bus', name: '校车', desc: '校区间校车时刻表' },
   { id: 'dorm', name: '宿舍', desc: '剩余电量' },
-  { id: 'ehall', name: '网上办事与校内页面', desc: '搜索 ehall 服务大厅应用，只读打开任意复旦校内页面' },
+  { id: 'ehall', name: '网上办事与校内页面', desc: '搜索 ehall 服务大厅应用，读取或经许可后交互操作任意复旦校内页面' },
   { id: 'hole', name: '树洞', desc: '搜索和阅读树洞帖子（需要树洞账号）' },
   { id: 'danke', name: '蛋壳课评', desc: '课程评价（需要树洞账号）' },
   { id: 'mail', name: '学生邮箱', desc: '收件箱（IMAP 只读，需要客户端专用密码）' },

@@ -117,7 +117,7 @@ async function main(argv: string[]): Promise<number> {
   const profile = typeof flags.profile === 'string' ? flags.profile : undefined;
   const browser = typeof flags.browser === 'string' ? flags.browser : undefined;
   const only = typeof flags.only === 'string' ? flags.only.split(/[,，\s]+/).filter(Boolean) : undefined;
-  if (first === 'mcp') { await serveMcp({ profile, browser, only }); return -1; }
+  if (first === 'mcp') { await serveMcp({ profile, browser, only, readOnly: flags['read-only'] === true || flags['read-only'] === 'true' }); return -1; }
   if (first === 'services') {
     print({ ok: true, data: OPS.map((o) => ({ name: o.name, command: `fdu ${o.name.replace('.', ' ')}`, summary: o.summary, login: o.login, effect: o.effect, sensitive: !!o.sensitive })) });
     return 0;

@@ -3,26 +3,31 @@ import { FduError } from '../core/errors';
 import { toWebvpnUrl, WEBVPN_HOST } from './webvpn';
 
 /**
- * 复旦校内通用只读页面提取：
+ * 复旦校内通用页面提取与校验：
  * - 域名白名单严格限制为 *.fudan.edu.cn（走 --webvpn 时也允许 10.x.x.x 校园内网 IP）；
- * - 从渲染后的 HTML 提取标题、正文、结构化表格和复旦站内链接；
- * - 保留页面加载期间拉到的只读 GET JSON 响应（截断过长内容，过滤明显令牌字段）。
+ * - 从渲染后的 HTML 提取标题、正文、结构化表格、可交互控件（按钮/Tab/输入框）和复旦站内链接；
+ * - 保留页面加载期间拉到的 JSON 响应（截断过长内容，严格过滤令牌/会话类字段）。
  */
 export interface PageTable { headers: string[]; rows: string[][] }
 export interface PageLink { text: string; url: string }
+export interface PageControl { kind: 'button' | 'tab' | 'input' | 'select' | 'textarea'; label: string; type?: string; value?: string; options?: string[] }
 export interface ExtractedPage {
   url: string;
   title: string;
   text: string;
   truncated?: boolean;
   tables: PageTable[];
+  controls?: PageControl[];
   links: PageLink[];
   apiData?: { url: string; data: unknown }[];
 }
 
 const FUDAN_HOST = (h: string) => h === 'fudan.edu.cn' || h.endsWith('.fudan.edu.cn');
 const CAMPUS_IP = (h: string) => /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
-const SECRET_KEY = /(?:^|_|-)(?:token|secret|password|passwd|cookie|session|ticket|csrf|auth)(?:$|_|-)/i;
+/** 匹配任何含令牌/密钥/会话/密码语义的字段名（包括驼峰如 tokenData、sesCtx） */
+const SECRET_KEY = /token|secret|password|passwd|cookie|session|sesctx|ticket|csrf|authkey|apikey/i;
+/** 只读模式（ehall.read --click）禁止点击的写入类按钮文案 */
+export const DANGEROUS_CLICK = /提交|确认|删除|退选|退课|支付|付款|缴费|注销|撤销|放弃|保存|申请提交|立即预约|预约提交|submit|delete|confirm|pay/i;
 
 /** 校验并规范化要读取的校内地址；拒绝复旦以外的域名 */
 export function resolveCampusUrl(raw: string, opts: { webvpn?: boolean } = {}): { targetUrl: string; viaWebvpn: boolean } {
@@ -33,12 +38,12 @@ export function resolveCampusUrl(raw: string, opts: { webvpn?: boolean } = {}): 
   if (u.hostname === WEBVPN_HOST) return { targetUrl: u.href, viaWebvpn: true };
   if (opts.webvpn) {
     if (!FUDAN_HOST(u.hostname) && !CAMPUS_IP(u.hostname)) {
-      throw new FduError('BAD_ARGS', '只能读取复旦网站（*.fudan.edu.cn）或校园内网（10.x.x.x）页面。');
+      throw new FduError('BAD_ARGS', '只能访问复旦网站（*.fudan.edu.cn）或校园内网（10.x.x.x）页面。');
     }
     return { targetUrl: toWebvpnUrl(u.href), viaWebvpn: true };
   }
   if (!FUDAN_HOST(u.hostname)) {
-    throw new FduError('BAD_ARGS', '只能读取复旦网站（*.fudan.edu.cn）上的页面。', '如果这是校园内网地址（10.x.x.x），加上 --webvpn。');
+    throw new FduError('BAD_ARGS', '只能访问复旦网站（*.fudan.edu.cn）上的页面。', '如果这是校园内网地址（10.x.x.x），加上 --webvpn。');
   }
   return { targetUrl: u.href, viaWebvpn: false };
 }
@@ -54,7 +59,7 @@ function cleanLine(s: string): string {
   return s.replace(/[\t\u00a0 ]+/g, ' ').trim();
 }
 
-/** 递归裁剪 API JSON：删掉令牌类字段、限制嵌套深度和数组长度，防止撑爆上下文 */
+/** 递归裁剪 API JSON：删掉令牌/会话类字段、限制嵌套深度和数组长度，防止撑爆上下文 */
 function trimJson(v: unknown, depth = 0): unknown {
   if (v === null || v === undefined || typeof v === 'boolean' || typeof v === 'number') return v;
   if (typeof v === 'string') return v.length > 500 ? `${v.slice(0, 500)}…` : v;
@@ -76,7 +81,7 @@ function trimJson(v: unknown, depth = 0): unknown {
   return undefined;
 }
 
-/** 从 HTML 快照里提取标题、正文、表格、复旦站内链接和只读 JSON 响应 */
+/** 从 HTML 快照里提取标题、正文、表格、可交互控件、复旦站内链接和脱敏 JSON 响应 */
 export function extractPage(
   snapshot: { url: string; title?: string; html: string; apiResponses?: { url: string; data: unknown }[] },
   opts: { maxChars?: number } = {},
@@ -85,8 +90,9 @@ export function extractPage(
   const $ = load(snapshot.html);
   const title = cleanLine(snapshot.title || $('title').first().text() || $('h1').first().text() || '');
 
-  // 提取表格（在移除标签前，只移除表格里的脚本/样式）
   $('script, style, noscript, svg, template').remove();
+
+  // 提取表格
   const tables: PageTable[] = [];
   $('table').each((_, tbl) => {
     if (tables.length >= 20) return;
@@ -102,6 +108,42 @@ export function extractPage(
     const headers = firstIsHeader ? allRows[0] : [];
     const rows = firstIsHeader ? allRows.slice(1, 100) : allRows.slice(0, 100);
     if (headers.length + rows.length >= 2) tables.push({ headers, rows });
+  });
+
+  // 提取可交互控件（帮助 AI 知道页面上有哪些 Tab、按钮、表单项）
+  const controls: PageControl[] = [];
+  const seenCtrl = new Set<string>();
+  const addCtrl = (c: PageControl) => {
+    if (controls.length >= 40 || !c.label) return;
+    const key = `${c.kind}:${c.label}`;
+    if (seenCtrl.has(key)) return;
+    seenCtrl.add(key);
+    controls.push(c);
+  };
+  $('[role="tab"], .el-tabs__item, .ant-tabs-tab').each((_, el) => {
+    addCtrl({ kind: 'tab', label: cleanLine($(el).text()).slice(0, 40) });
+  });
+  $('button, [role="button"], input[type="button"], input[type="submit"]').each((_, el) => {
+    const label = cleanLine($(el).text() || $(el).attr('value') || $(el).attr('aria-label') || '').slice(0, 40);
+    addCtrl({ kind: 'button', label });
+  });
+  $('input:not([type="hidden"]):not([type="button"]):not([type="submit"]), textarea, select').each((_, el) => {
+    const tag = el.tagName.toLowerCase();
+    const id = $(el).attr('id');
+    const forLabel = id ? cleanLine($(`label[for="${id}"]`).first().text()) : '';
+    const parentLabel = cleanLine($(el).closest('label, .el-form-item, .ant-form-item').find('label, .el-form-item__label, .ant-form-item-label').first().text());
+    const label = (forLabel || parentLabel || cleanLine($(el).attr('placeholder') || $(el).attr('aria-label') || $(el).attr('name') || '')).slice(0, 50);
+    if (!label) return;
+    if (tag === 'select') {
+      const options = $(el).find('option').map((_i, o) => cleanLine($(o).text())).get().filter(Boolean).slice(0, 15);
+      addCtrl({ kind: 'select', label, ...(options.length ? { options } : {}) });
+    } else if (tag === 'textarea') {
+      addCtrl({ kind: 'textarea', label });
+    } else {
+      const type = $(el).attr('type') || 'text';
+      if (type === 'password') return;
+      addCtrl({ kind: 'input', label, type });
+    }
   });
 
   // 提取复旦站内链接
@@ -123,7 +165,7 @@ export function extractPage(
     links.push({ text: label.slice(0, 80), url: abs.href });
   });
 
-  // 正文提取：在块级元素后插入换行，再折叠多余空行
+  // 正文提取
   $('br').replaceWith('\n');
   $('p, div, li, tr, h1, h2, h3, h4, h5, h6, section, article, dt, dd').each((_, el) => {
     $(el).append('\n');
@@ -137,7 +179,7 @@ export function extractPage(
   const truncated = rawText.length > maxChars;
   const text = truncated ? rawText.slice(0, maxChars) : rawText;
 
-  // 只读 GET JSON 响应（裁剪到合理体积）
+  // 脱敏 JSON 响应（裁剪到合理体积）
   const apiData: { url: string; data: unknown }[] = [];
   let apiBudget = 16_000;
   for (const item of snapshot.apiResponses ?? []) {
@@ -156,6 +198,7 @@ export function extractPage(
     text,
     ...(truncated ? { truncated: true } : {}),
     tables,
+    ...(controls.length ? { controls } : {}),
     links,
     ...(apiData.length ? { apiData } : {}),
   };

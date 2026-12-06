@@ -8,8 +8,14 @@ export type StorageState = Awaited<ReturnType<APIRequestContext['storageState']>
 export interface RawResponse { status: number; url: string; contentType: string; text: string }
 /** retries：GET / HEAD 遇到网络错误或 429 / 5xx 时重试几次（默认 2；POST 等不重试） */
 export interface FetchInit { method?: string; headers?: Record<string, string>; body?: string; timeoutMs?: number; retries?: number }
-/** 无界面打开页面后的只读快照（正文 HTML + 页面自己拉到的只读 GET JSON 响应） */
-export interface PageSnapshot { url: string; title: string; html: string; apiResponses: { url: string; data: unknown }[] }
+/** 页面交互步骤（供 ehall.read --click 和 ehall.act 使用） */
+export type PageAction =
+  | { action: 'click'; text: string }
+  | { action: 'fill'; label: string; value: string }
+  | { action: 'select'; label: string; value: string }
+  | { action: 'wait'; seconds?: number };
+/** 打开页面后的快照（正文 HTML + 页面自己拉到的 JSON 响应 + 已执行的交互步骤） */
+export interface PageSnapshot { url: string; title: string; html: string; apiResponses: { url: string; data: unknown }[]; executed?: string[] }
 
 const STATE = 'state.json';
 const LOGIN_LOG = 'login.json';
@@ -311,16 +317,34 @@ export class Session {
   }
 
   /**
-   * 在无界面浏览器里只读打开页面：自动走完统一身份认证跳转，等前端脚本和异步数据加载一小会儿，
-   * 返回最终地址、标题、整页 HTML（含同源 iframe）以及页面加载期间发出的只读 GET JSON 响应。
-   * 停在统一身份认证登录页超过 stuckOnUisMs 时抛出 NeedLoginError。
+   * 在浏览器里打开页面：自动走完统一身份认证跳转，等前端脚本和异步数据加载就绪；
+   * 可选按顺序执行 steps（点击 Tab/按钮、填写表单、选择下拉项）；
+   * handoff=true 时使用有界面浏览器，执行完步骤后把窗口留给用户核对并手动点最终提交。
    */
-  async inspectPage(url: string, opts: { waitMs?: number; timeoutMs?: number; stuckOnUisMs?: number; platform?: FudanPlatform; maxApi?: number } = {}): Promise<PageSnapshot> {
+  async inspectPage(
+    url: string,
+    opts: {
+      waitMs?: number;
+      timeoutMs?: number;
+      stuckOnUisMs?: number;
+      platform?: FudanPlatform;
+      maxApi?: number;
+      steps?: PageAction[];
+      handoff?: boolean;
+      onHandoff?: (msg: string) => void;
+    } = {},
+  ): Promise<PageSnapshot> {
     if (!this.hasState() && !this.fromBrowser) throw new NeedLoginError(opts.platform ?? 'jwfw', undefined, { url });
     const started = Date.now();
     await this.dropBrowserPage();
-    const browser = this.browser ??= await this.launch(true);
-    const context = await browser.newContext({ storageState: await this.state(), proxy: proxyFromEnv(), userAgent: UA, viewport: { width: 1280, height: 900 } });
+    const headless = !opts.handoff;
+    const browser = headless ? (this.browser ??= await this.launch(true)) : await this.launch(false);
+    const context = await browser.newContext({
+      storageState: await this.state(),
+      proxy: proxyFromEnv(),
+      userAgent: UA,
+      viewport: headless ? { width: 1280, height: 900 } : null,
+    });
     const apiResponses: { url: string; data: unknown }[] = [];
     const maxApi = opts.maxApi ?? 15;
     const pending: Promise<void>[] = [];
@@ -346,62 +370,98 @@ export class Session {
       const timeoutMs = opts.timeoutMs ?? 25_000;
       const settleMs = opts.waitMs ?? 3_000;
       void page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => undefined);
-      const deadline = Date.now() + timeoutMs;
-      let onUisSince = 0;
-      let settledSince = 0;
-      let lastUrl = '';
-      let lastTextLen = 0;
-      while (Date.now() < deadline) {
-        await sleep(400);
-        if (page.isClosed()) break;
-        const cur = page.url();
-        if (!cur || cur === 'about:blank') continue;
-        if (isUisLoginUrl(cur)) {
-          settledSince = 0;
-          lastUrl = cur;
-          onUisSince ||= Date.now();
-          if (Date.now() - onUisSince > (opts.stuckOnUisMs ?? 6000)) throw new NeedLoginError(opts.platform ?? 'jwfw', undefined, { url });
-          continue;
+      const waitSettled = async (ms: number, maxWait: number) => {
+        const deadline = Date.now() + maxWait;
+        let onUisSince = 0;
+        let settledSince = 0;
+        let lastUrl = '';
+        let lastTextLen = 0;
+        while (Date.now() < deadline) {
+          await sleep(400);
+          if (page.isClosed()) break;
+          const cur = page.url();
+          if (!cur || cur === 'about:blank') continue;
+          if (isUisLoginUrl(cur)) {
+            settledSince = 0;
+            lastUrl = cur;
+            onUisSince ||= Date.now();
+            if (headless && Date.now() - onUisSince > (opts.stuckOnUisMs ?? 6000)) throw new NeedLoginError(opts.platform ?? 'jwfw', undefined, { url });
+            continue;
+          }
+          onUisSince = 0;
+          if (cur !== lastUrl) {
+            lastUrl = cur;
+            settledSince = 0;
+            loaded = false;
+            continue;
+          }
+          const textLen = await page.evaluate('document.body ? document.body.innerText.trim().length : 0')
+            .then((v) => (typeof v === 'number' ? v : 0))
+            .catch(() => -1);
+          if (textLen < 0) { settledSince = 0; continue; }
+          if (textLen !== lastTextLen) {
+            lastTextLen = textLen;
+            if (textLen > 0) settledSince = Date.now();
+            continue;
+          }
+          if (!loaded && textLen === 0) continue;
+          settledSince ||= Date.now();
+          if (Date.now() - settledSince >= ms) break;
         }
-        onUisSince = 0;
-        if (cur !== lastUrl) {
-          lastUrl = cur;
-          settledSince = 0;
-          loaded = false;
-          continue;
-        }
-        const textLen = await page.evaluate('document.body ? document.body.innerText.trim().length : 0')
-          .then((v) => (typeof v === 'number' ? v : 0))
-          .catch(() => -1);
-        if (textLen < 0) { settledSince = 0; continue; }
-        if (textLen !== lastTextLen) {
-          lastTextLen = textLen;
-          if (textLen > 0) settledSince = Date.now();
-          continue;
-        }
-        if (!loaded && textLen === 0) continue;
-        settledSince ||= Date.now();
-        if (Date.now() - settledSince >= settleMs) break;
+      };
+
+      await waitSettled(opts.steps?.length ? Math.min(settleMs, 2000) : settleMs, timeoutMs);
+      if (isUisLoginUrl(page.url())) throw new NeedLoginError(opts.platform ?? 'jwfw', undefined, { url });
+
+      const executed: string[] = [];
+      for (const step of opts.steps ?? []) {
+        await runPageStep(page, step);
+        executed.push(
+          step.action === 'click' ? `click:${step.text}`
+            : step.action === 'fill' ? `fill:${step.label}`
+              : step.action === 'select' ? `select:${step.label}=${step.value}`
+                : `wait:${step.seconds ?? 2}s`,
+        );
+        await sleep(350);
       }
+      if (opts.steps?.length) await waitSettled(settleMs, Math.min(timeoutMs, 15_000));
+
+      if (opts.handoff && !page.isClosed()) {
+        opts.onHandoff?.('已在浏览器里打开页面并执行预填步骤：请核对内容后手动点击提交，完成后关掉浏览器窗口即可（最长等待 5 分钟）。');
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([
+          new Promise<void>((resolve) => { context.on('close', () => resolve()); browser.on('disconnected', () => resolve()); page.on('close', () => resolve()); }),
+          new Promise<void>((resolve) => { timer = setTimeout(resolve, 300_000); }),
+        ]);
+        clearTimeout(timer);
+      }
+
       await Promise.all(pending);
-      const finalUrl = page.url() || url;
+      const finalUrl = (!page.isClosed() ? page.url() : '') || url;
       if (isUisLoginUrl(finalUrl)) throw new NeedLoginError(opts.platform ?? 'jwfw', undefined, { url });
-      const title = await page.title().catch(() => '');
-      const html = await page.evaluate(`(() => {
-        const parts = [document.documentElement.outerHTML];
-        for (const f of document.querySelectorAll('iframe')) { try { if (f.contentDocument) parts.push(f.contentDocument.documentElement.outerHTML); } catch {} }
-        return parts.join('\\n');
-      })()`).then((v) => String(v ?? '')).catch(() => '');
-      const state = await context.storageState();
-      const old = this.ctx;
-      this.ctx = await request.newContext({ storageState: state, userAgent: UA, timeout: 20_000, proxy: proxyFromEnv() });
-      if (old) setTimeout(() => { void old.dispose().catch(() => undefined); }, 30_000).unref();
-      this.dirty = true;
-      this.fromBrowser = true;
-      debugTime('只读打开页面', url, started);
-      return { url: finalUrl, title, html, apiResponses };
+      const title = !page.isClosed() ? await page.title().catch(() => '') : '';
+      const html = !page.isClosed()
+        ? await page.evaluate(`(() => {
+            const parts = [document.documentElement.outerHTML];
+            for (const f of document.querySelectorAll('iframe')) { try { if (f.contentDocument) parts.push(f.contentDocument.documentElement.outerHTML); } catch {} }
+            return parts.join('\\n');
+          })()`).then((v) => String(v ?? '')).catch(() => '')
+        : '';
+      if (browser.isConnected()) {
+        const state = await context.storageState().catch(() => undefined);
+        if (state) {
+          const old = this.ctx;
+          this.ctx = await request.newContext({ storageState: state, userAgent: UA, timeout: 20_000, proxy: proxyFromEnv() });
+          if (old) setTimeout(() => { void old.dispose().catch(() => undefined); }, 30_000).unref();
+          this.dirty = true;
+          this.fromBrowser = true;
+        }
+      }
+      debugTime(opts.steps?.length ? '页面交互' : '只读打开页面', url, started);
+      return { url: finalUrl, title, html, apiResponses, ...(executed.length ? { executed } : {}) };
     } finally {
       await context.close().catch(() => undefined);
+      if (!headless) await browser.close().catch(() => undefined);
     }
   }
 
@@ -504,5 +564,73 @@ export class Session {
     await this.browser?.close().catch(() => undefined);
     this.ctx = undefined;
     this.browser = undefined;
+  }
+}
+
+/** 在页面（含同源 iframe）里执行单步交互：优先按语义角色 / 标签定位 */
+async function runPageStep(page: Page, step: PageAction): Promise<void> {
+  if (step.action === 'wait') {
+    await sleep(Math.min(Math.max(step.seconds ?? 2, 0.5), 10) * 1000);
+    return;
+  }
+  const frames = [page.mainFrame(), ...page.frames().filter((f) => f !== page.mainFrame())];
+  if (step.action === 'click') {
+    for (const frame of frames) {
+      const candidates = [
+        frame.getByRole('tab', { name: step.text, exact: true }),
+        frame.getByRole('button', { name: step.text, exact: true }),
+        frame.getByRole('link', { name: step.text, exact: true }),
+        frame.getByText(step.text, { exact: true }),
+        frame.getByText(step.text),
+      ];
+      for (const loc of candidates) {
+        const first = loc.first();
+        if (await first.isVisible().catch(() => false)) {
+          await first.click({ timeout: 5_000 });
+          return;
+        }
+      }
+    }
+    throw new FduError('NOT_FOUND', `页面上没有找到可点击的「${step.text}」。`, '先用 `fdu ehall read --url <地址>` 查看页面上的 controls（按钮和 Tab 名称）。');
+  }
+  if (step.action === 'fill') {
+    for (const frame of frames) {
+      const candidates = [
+        frame.getByLabel(step.label),
+        frame.getByPlaceholder(step.label),
+        frame.locator('.el-form-item, .ant-form-item', { hasText: step.label }).locator('input:not([type="hidden"]), textarea'),
+      ];
+      for (const loc of candidates) {
+        const first = loc.first();
+        if (await first.isVisible().catch(() => false)) {
+          await first.fill(step.value, { timeout: 5_000 });
+          return;
+        }
+      }
+    }
+    throw new FduError('NOT_FOUND', `页面上没有找到输入框「${step.label}」。`, '先用 `fdu ehall read --url <地址>` 查看页面上的 controls。');
+  }
+  if (step.action === 'select') {
+    for (const frame of frames) {
+      const native = frame.getByLabel(step.label).first();
+      if (await native.isVisible().catch(() => false)) {
+        const tag = await native.evaluate((el) => el.tagName.toLowerCase()).catch(() => '');
+        if (tag === 'select') {
+          await native.selectOption({ label: step.value }).catch(() => native.selectOption(step.value));
+          return;
+        }
+      }
+      // ElementUI / AntDesign 自定义下拉框：先点输入框展开，再点下拉选项
+      const trigger = frame.locator('.el-form-item, .ant-form-item', { hasText: step.label }).locator('.el-select, .ant-select, input').first();
+      if (await trigger.isVisible().catch(() => false)) {
+        await trigger.click({ timeout: 5_000 });
+        await sleep(300);
+        const opt = page.getByRole('option', { name: step.value }).first();
+        if (await opt.isVisible().catch(() => false)) { await opt.click({ timeout: 5_000 }); return; }
+        const fallback = page.getByText(step.value, { exact: true }).last();
+        if (await fallback.isVisible().catch(() => false)) { await fallback.click({ timeout: 5_000 }); return; }
+      }
+    }
+    throw new FduError('NOT_FOUND', `页面上没有找到下拉项「${step.label} = ${step.value}」。`);
   }
 }

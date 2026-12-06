@@ -1,9 +1,30 @@
 import { z } from 'zod';
 import { ensureWebvpn } from '../core/auth';
 import { FduError } from '../core/errors';
+import type { PageAction } from '../core/session';
 import { EHALL_HOME, readEhallDetail, searchEhallApps } from '../services/ehall';
-import { extractPage, isAllowedCampusUrl, resolveCampusUrl } from '../services/page-read';
+import { DANGEROUS_CLICK, extractPage, isAllowedCampusUrl, resolveCampusUrl } from '../services/page-read';
 import { flag, int, op, type Op } from './shared';
+
+const StepSchema: z.ZodType<PageAction> = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('click'), text: z.string().min(1).max(80) }),
+  z.object({ action: z.literal('fill'), label: z.string().min(1).max(80), value: z.string().max(4000) }),
+  z.object({ action: z.literal('select'), label: z.string().min(1).max(80), value: z.string().min(1).max(200) }),
+  z.object({ action: z.literal('wait'), seconds: z.number().min(0.5).max(10).optional() }),
+]);
+
+export function parseSteps(raw?: string): PageAction[] {
+  if (!raw?.trim()) return [];
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch {
+    throw new FduError('BAD_ARGS', '--steps 必须是合法的 JSON 数组。', '示例：--steps \'[{"action":"click","text":"我的申请"}]\'');
+  }
+  const checked = z.array(StepSchema).max(20).safeParse(parsed);
+  if (!checked.success) {
+    throw new FduError('BAD_ARGS', `交互步骤格式不对：${checked.error.issues[0]?.message ?? '请检查字段'}`, '每步支持 {"action":"click","text":"..."}、{"action":"fill","label":"...","value":"..."}、{"action":"select","label":"...","value":"..."}、{"action":"wait","seconds":2}。');
+  }
+  return checked.data;
+}
 
 export const EHALL_OPS: Op[] = [
   op({
@@ -30,23 +51,87 @@ export const EHALL_OPS: Op[] = [
   }),
   op({
     name: 'ehall.read',
-    summary: '通用只读页面读取：用复旦账号会话在无界面浏览器里打开任意复旦校内页面（*.fudan.edu.cn，或加 --webvpn 访问校园内网），提取标题、正文、表格、站内链接以及页面加载到的只读 GET JSON 数据。只看，不点击、不提交。',
+    summary: '通用只读页面读取：用复旦账号会话在无界面浏览器里打开任意复旦校内页面（*.fudan.edu.cn，或加 --webvpn 访问校园内网），可选用 --click 切换 Tab / 翻页，提取标题、正文、表格、可交互控件（controls）、站内链接以及脱敏后的 JSON 数据。只读，禁止点击提交/删除/支付类按钮。',
     login: 'uis', effect: 'read', sensitive: true,
     params: {
       url: z.string().url().describe('要读取的复旦校内页面地址（如 ehall.apps 返回的链接）'),
+      click: z.string().optional().describe('打开后依次点击的只读 Tab 或导航文字（多个用逗号分开），如「我的申请」；禁止点提交/确认/删除/支付类按钮'),
       webvpn: flag('经 WebVPN 访问（校外访问纯内网或 10.x.x.x 地址时使用）'),
       wait: int('等页面异步数据加载几秒，默认 3', 1, 15),
       maxChars: int('正文最多返回多少字，默认 20000', 1000, 100_000),
     },
-    examples: ['fdu ehall read --url https://ehall.fudan.edu.cn/...', 'fdu ehall read --url http://10.64.130.6/day.asp?b=H2 --webvpn'],
+    examples: ['fdu ehall read --url https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp --click "我的申请"', 'fdu ehall read --url http://10.64.130.6/day.asp?b=H2 --webvpn'],
     async run(ctx, a) {
       const { targetUrl, viaWebvpn } = resolveCampusUrl(a.url, { webvpn: a.webvpn });
+      const clicks = (a.click ?? '').split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+      const dangerous = clicks.find((c) => DANGEROUS_CLICK.test(c));
+      if (dangerous) {
+        throw new FduError('BAD_ARGS', `ehall.read 只允许只读导航，不允许点击「${dangerous}」。`, '需要执行填写或提交等写入操作时，先向用户确认，再使用 `fdu ehall act`。');
+      }
       if (viaWebvpn) await ensureWebvpn(ctx.session);
-      const snap = await ctx.session.inspectPage(targetUrl, { waitMs: (a.wait ?? 3) * 1000, timeoutMs: 30_000, platform: 'jwfw' });
+      const snap = await ctx.session.inspectPage(targetUrl, {
+        waitMs: (a.wait ?? 3) * 1000,
+        timeoutMs: 30_000,
+        platform: 'jwfw',
+        steps: clicks.map((text) => ({ action: 'click', text })),
+      });
       if (!isAllowedCampusUrl(snap.url)) {
         throw new FduError('BAD_ARGS', '这个链接跳转到了复旦以外的网站，已停止读取。');
       }
-      return extractPage(snap, { maxChars: a.maxChars ?? 20_000 });
+      return { ...extractPage(snap, { maxChars: a.maxChars ?? 20_000 }), ...(snap.executed ? { executed: snap.executed } : {}) };
+    },
+  }),
+  op({
+    name: 'ehall.act',
+    summary: '在复旦校内页面（*.fudan.edu.cn）执行真实交互或写入操作（点击、填写表单、选择下拉项）：支持直接执行，也支持 --handoff 打开可见浏览器预填后交由用户人工核对提交。AI 调用前必须先向用户说明目标页面和每一步操作，获得明确许可后再调用。',
+    login: 'uis', effect: 'remote-write', sensitive: true, cache: false,
+    params: {
+      url: z.string().url().describe('复旦校内页面地址（仅允许 *.fudan.edu.cn，或加 --webvpn 访问 10.x.x.x）'),
+      steps: z.preprocess((v) => (typeof v === 'string' || v === undefined ? v : JSON.stringify(v)), z.string().optional())
+        .describe('JSON 数组格式的交互步骤：[{"action":"click","text":"..."},{"action":"fill","label":"...","value":"..."},{"action":"select","label":"...","value":"..."},{"action":"wait","seconds":2}]'),
+      handoff: flag('打开可见浏览器执行上述步骤后停住，留给你核对并手动点最终提交（关掉窗口后结束）'),
+      confirm: flag('命令行里确认执行写入交互（不加 --handoff 时需要；MCP 调用前由 AI 先征得用户许可）'),
+      webvpn: flag('经 WebVPN 访问（校外访问纯内网或 10.x.x.x 地址时使用）'),
+      wait: int('执行完步骤后等页面更新几秒，默认 2', 1, 15),
+      maxChars: int('正文最多返回多少字，默认 20000', 1000, 100_000),
+    },
+    examples: [
+      'fdu ehall act --url https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp --steps \'[{"action":"click","text":"我的申请"}]\' --confirm',
+      'fdu ehall act --url https://workflow1.fudan.edu.cn/v2/site/appGroup?id=5 --handoff',
+    ],
+    async run(ctx, a) {
+      const { targetUrl, viaWebvpn } = resolveCampusUrl(a.url, { webvpn: a.webvpn });
+      const steps = parseSteps(a.steps);
+      if (!a.handoff && !steps.length) {
+        throw new FduError('BAD_ARGS', '没有提供 --steps，也没有加 --handoff。', '传 --steps 执行交互步骤，或加 --handoff 打开可见浏览器人工操作。');
+      }
+      // 命令行直接执行写入交互时，要求 --confirm 或终端内人工确认（MCP 由客户端确认 + 工具说明要求 AI 先征得用户许可）
+      if (!ctx.mcp && !a.handoff && !a.confirm) {
+        if (!ctx.prompt) {
+          throw new FduError('PERMISSION', '执行学校系统写入交互前需要明确确认。', '确认步骤无误后加上 --confirm，或加 --handoff 在可见浏览器里人工核对后提交。');
+        }
+        ctx.log(`即将访问：${targetUrl}`);
+        ctx.log(`计划执行步骤：\n${steps.map((s, i) => `  ${i + 1}. ${JSON.stringify(s)}`).join('\n')}`);
+        const ans = (await ctx.prompt('确认执行以上交互操作？输入 y 确认，其他取消：')).trim().toLowerCase();
+        if (ans !== 'y' && ans !== 'yes') throw new FduError('PERMISSION', '已取消操作。');
+      }
+      if (viaWebvpn) await ensureWebvpn(ctx.session);
+      const snap = await ctx.session.inspectPage(targetUrl, {
+        waitMs: (a.wait ?? 2) * 1000,
+        timeoutMs: 30_000,
+        platform: 'jwfw',
+        steps,
+        handoff: a.handoff,
+        onHandoff: ctx.log,
+      });
+      if (!isAllowedCampusUrl(snap.url)) {
+        throw new FduError('BAD_ARGS', '页面跳转到了复旦以外的网站，已停止。');
+      }
+      return {
+        ...extractPage(snap, { maxChars: a.maxChars ?? 20_000 }),
+        executed: snap.executed ?? [],
+        handoff: Boolean(a.handoff),
+      };
     },
   }),
 ];

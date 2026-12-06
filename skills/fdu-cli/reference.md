@@ -619,7 +619,7 @@ fdu bus schedule --holiday
 
 ## 网上办事与校内页面
 
-搜索 ehall 服务大厅应用，只读打开任意复旦校内页面
+搜索 ehall 服务大厅应用，读取或经许可后交互操作任意复旦校内页面
 
 ### `fdu ehall apps`
 
@@ -642,20 +642,42 @@ fdu ehall apps --app-id 30187
 
 ### `fdu ehall read`
 
-通用只读页面读取：用复旦账号会话在无界面浏览器里打开任意复旦校内页面（*.fudan.edu.cn，或加 --webvpn 访问校园内网），提取标题、正文、表格、站内链接以及页面加载到的只读 GET JSON 数据。只看，不点击、不提交。
+通用只读页面读取：用复旦账号会话在无界面浏览器里打开任意复旦校内页面（*.fudan.edu.cn，或加 --webvpn 访问校园内网），可选用 --click 切换 Tab / 翻页，提取标题、正文、表格、可交互控件（controls）、站内链接以及脱敏后的 JSON 数据。只读，禁止点击提交/删除/支付类按钮。
 
 登录：复旦账号 · 只读 · **隐私数据** · MCP：`ehall_read`
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `--url` | string | 是 | 要读取的复旦校内页面地址（如 ehall.apps 返回的链接） |
+| `--click` | string |  | 打开后依次点击的只读 Tab 或导航文字（多个用逗号分开），如「我的申请」；禁止点提交/确认/删除/支付类按钮 |
 | `--webvpn` | boolean |  | 经 WebVPN 访问（校外访问纯内网或 10.x.x.x 地址时使用） |
 | `--wait` | integer |  | 等页面异步数据加载几秒，默认 3 |
 | `--max-chars` | integer |  | 正文最多返回多少字，默认 20000 |
 
 ```bash
-fdu ehall read --url https://ehall.fudan.edu.cn/...
+fdu ehall read --url https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp --click "我的申请"
 fdu ehall read --url http://10.64.130.6/day.asp?b=H2 --webvpn
+```
+
+### `fdu ehall act`
+
+在复旦校内页面（*.fudan.edu.cn）执行真实交互或写入操作（点击、填写表单、选择下拉项）：支持直接执行，也支持 --handoff 打开可见浏览器预填后交由用户人工核对提交。AI 调用前必须先向用户说明目标页面和每一步操作，获得明确许可后再调用。
+
+登录：复旦账号 · 会向学校系统写入（需用户许可） · **隐私数据** · MCP：`ehall_act`
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `--url` | string | 是 | 复旦校内页面地址（仅允许 *.fudan.edu.cn，或加 --webvpn 访问 10.x.x.x） |
+| `--steps` | string |  | JSON 数组格式的交互步骤：[{"action":"click","text":"..."},{"action":"fill","label":"...","value":"..."},{"action":"select","label":"...","value":"..."},{"action":"wait","seconds":2}] |
+| `--handoff` | boolean |  | 打开可见浏览器执行上述步骤后停住，留给你核对并手动点最终提交（关掉窗口后结束） |
+| `--confirm` | boolean |  | 命令行里确认执行写入交互（不加 --handoff 时需要；MCP 调用前由 AI 先征得用户许可） |
+| `--webvpn` | boolean |  | 经 WebVPN 访问（校外访问纯内网或 10.x.x.x 地址时使用） |
+| `--wait` | integer |  | 执行完步骤后等页面更新几秒，默认 2 |
+| `--max-chars` | integer |  | 正文最多返回多少字，默认 20000 |
+
+```bash
+fdu ehall act --url https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp --steps '[{"action":"click","text":"我的申请"}]' --confirm
+fdu ehall act --url https://workflow1.fudan.edu.cn/v2/site/appGroup?id=5 --handoff
 ```
 
 ## 树洞

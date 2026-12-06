@@ -130,3 +130,79 @@ describe('ehall 服务搜索与详情接口', () => {
     expect(filterEhallApps(r.apps, { keyword: '奖学金 学生工作部' })).toHaveLength(1);
   });
 });
+
+describe('交互安全护栏与 MCP 许可提示', () => {
+  it('驼峰命名的 tokenData / sesCtx 会被脱敏，同时提取页面 controls', () => {
+    const out = extractPage({
+      url: 'https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp',
+      html: `<html><body>
+        <div role="tab">奖项申请</div><div role="tab">我的申请</div>
+        <button>查询</button>
+        <input type="text" placeholder="快速搜索" />
+        <input type="password" placeholder="密码" />
+      </body></html>`,
+      apiResponses: [
+        { url: 'https://xgxt.fudan.edu.cn/xsfw/admin/upms/user/logindata', data: { deptName: '微电子', tokenData: 'SECRET_1', sesCtx: 'SECRET_2' } },
+      ],
+    });
+    expect(out.apiData?.[0].data).toEqual({ deptName: '微电子' });
+    expect(out.controls).toEqual([
+      { kind: 'tab', label: '奖项申请' },
+      { kind: 'tab', label: '我的申请' },
+      { kind: 'button', label: '查询' },
+      { kind: 'input', label: '快速搜索', type: 'text' },
+    ]);
+  });
+
+  it('ehall.read --click 禁止点击提交/删除/支付类按钮；ehall.act 非交互命令行需要 --confirm', async () => {
+    const readOp = findOp('ehall.read')!;
+    const blocked = await runOp(readOp, {} as Ctx, { url: 'https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp', click: '提交申请' });
+    expect(blocked).toMatchObject({ ok: false, error: { code: 'BAD_ARGS', message: expect.stringContaining('只允许只读导航') } });
+
+    const actOp = findOp('ehall.act')!;
+    const noConfirm = await runOp(actOp, { now: () => Date.now() } as unknown as Ctx, {
+      url: 'https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp',
+      steps: JSON.stringify([{ action: 'click', text: '提交申请' }]),
+    });
+    expect(noConfirm).toMatchObject({ ok: false, error: { code: 'PERMISSION' } });
+
+    const badSteps = await runOp(actOp, { now: () => Date.now() } as unknown as Ctx, {
+      url: 'https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp',
+      steps: 'not-json',
+      confirm: true,
+    });
+    expect(badSteps).toMatchObject({ ok: false, error: { code: 'BAD_ARGS' } });
+  });
+
+  it('MCP：ehall_act 标了 destructiveHint=true 与许可提示；--read-only 会隐藏它', async () => {
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+    const { Session } = await import('../src/core/session');
+    const { Store } = await import('../src/core/store');
+    const { buildServer, toolDescription } = await import('../src/mcp');
+    const store = new Store('mcp-act-test');
+    const session = new Session(store);
+
+    expect(toolDescription(findOp('ehall.act')!)).toContain('获得用户明确许可后再调用');
+
+    const full = buildServer(session, store, { only: ['ehall'] });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await full.connect(a);
+    const c1 = new Client({ name: 't1', version: '0' });
+    await c1.connect(b);
+    const { tools: t1 } = await c1.listTools();
+    const actTool = t1.find((t) => t.name === 'ehall_act');
+    expect(actTool?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+    await c1.close();
+
+    const ro = buildServer(session, store, { only: ['ehall'], readOnly: true });
+    const [ra, rb] = InMemoryTransport.createLinkedPair();
+    await ro.connect(ra);
+    const c2 = new Client({ name: 't2', version: '0' });
+    await c2.connect(rb);
+    const { tools: t2 } = await c2.listTools();
+    expect(t2.map((t) => t.name).sort()).toEqual(['ehall_apps', 'ehall_read']);
+    await c2.close();
+    await session.close();
+  });
+});

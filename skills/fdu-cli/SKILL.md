@@ -5,7 +5,7 @@ description: 查询复旦大学校园服务：eLearning 课程 / 作业 / DDL / 
 
 # 复旦校园服务（fdu-cli）
 
-用 `fdu` 命令行（或同名 MCP 服务的工具）读取用户本人在复旦各系统里的数据。所有操作对学校系统**只读**：不能提交作业、选课、发帖、发邮件。
+用 `fdu` 命令行（或同名 MCP 服务的工具）访问用户本人在复旦各系统里的数据。绝大多数查询命令对学校系统**只读**；唯一可向学校系统执行页面交互 / 写入的是 `ehall.act`（MCP：`ehall_act`）：**调用 `ehall.act` 前必须先向用户清楚说明目标网址和每一步操作，获得用户明确许可后再调用**；需要人工核对最终提交时优先加 `--handoff` 打开可见浏览器。
 
 ## 怎么调用
 
@@ -25,7 +25,7 @@ description: 查询复旦大学校园服务：eLearning 课程 / 作业 / DDL / 
 
 ## 隐私
 
-- `jw.grades`、`jw.gpa`、`jw.program`、`card.transactions`、`library.loans`、`library.history`、`ehall.read`、`mail.list`、`mail.read` 返回隐私数据（消费记录能看出用户的行踪和习惯）：只用来回答用户本人的问题。**不要**写进代码仓库、提交信息、日志、issue / PR，也不要贴到别的服务里。
+- `jw.grades`、`jw.gpa`、`jw.program`、`card.transactions`、`library.loans`、`library.history`、`ehall.read`、`ehall.act`、`mail.list`、`mail.read` 返回隐私数据（消费记录能看出用户的行踪和习惯）：只用来回答用户本人的问题。**不要**写进代码仓库、提交信息、日志、issue / PR，也不要贴到别的服务里。
 - 不要把 `~/.config/fdu-cli/`（Windows：`%APPDATA%\fdu-cli\`）里的文件读出来、复制或提交，那是登录凭证。
 - 树洞内容是匿名同学的个人看法：引用时说明来源和洞号，综合多条再下结论，不当作事实。
 

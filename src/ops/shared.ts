@@ -29,7 +29,7 @@ export interface Ctx {
   mcp?: boolean;
 }
 
-export type Effect = 'read' | 'local-write' | 'auth';
+export type Effect = 'read' | 'local-write' | 'remote-write' | 'auth';
 
 export interface Op {
   /** 形如 jw.grades；命令行写成 fdu jw grades */
@@ -40,7 +40,7 @@ export interface Op {
   login: 'uis' | 'hole' | 'mail' | 'none';
   /** 成绩、邮件等隐私数据：编程助理不要主动转述给别人或写进仓库 */
   sensitive?: boolean;
-  /** read 只读；local-write 只写本机文件（下载）；auth 登录 / 退出 */
+  /** read 只读；local-write 只写本机文件（下载）；remote-write 校内页面交互/写入（需用户许可）；auth 登录 / 退出 */
   effect: Effect;
   /** 需要在终端里输入密码的操作不开放给 MCP */
   mcp?: boolean;

@@ -33,6 +33,7 @@ export function toolDescription(op: Op): string {
     LOGIN_NOTE[op.login],
     op.sensitive ? '返回的是隐私数据（成绩 / 邮件等）：只用来回答用户本人的问题，不要写进代码仓库、提交信息或发给别人。' : '',
     op.effect === 'local-write' ? '会在本机写文件（不覆盖已有文件）。' : '',
+    op.effect === 'remote-write' ? '会在学校系统页面执行交互或写入操作：调用前必须先向用户清楚说明目标页面和每一步要执行的操作，获得用户明确许可后再调用。' : '',
   ].filter(Boolean).join('\n');
 }
 
@@ -45,17 +46,18 @@ export function matchOnly(op: Op, only?: string[]): boolean {
   return set.has(group) || set.has(op.name);
 }
 
-export function buildServer(session: Session, store: Store, opts: { only?: string[] } = {}): McpServer {
+export function buildServer(session: Session, store: Store, opts: { only?: string[]; readOnly?: boolean } = {}): McpServer {
   const server = new McpServer({ name: 'fudan', version: VERSION });
   // 所有调用共用一个登录会话和浏览器：排队一个个来，免得一个调用结束时关掉另一个正在用的浏览器
   let queue: Promise<unknown> = Promise.resolve();
   const serial = <T>(fn: () => Promise<T>): Promise<T> => { const next = queue.then(fn, fn); queue = next.catch(() => undefined); return next; };
   for (const op of OPS) {
     if (op.mcp === false || !matchOnly(op, opts.only)) continue;
+    if (opts.readOnly && op.effect === 'remote-write') continue;
     server.registerTool(op.name.replace('.', '_'), {
       description: toolDescription(op),
       inputSchema: mcpShape(op),
-      annotations: { readOnlyHint: op.effect === 'read', destructiveHint: false, openWorldHint: true },
+      annotations: { readOnlyHint: op.effect === 'read', destructiveHint: op.effect === 'remote-write', openWorldHint: true },
     }, async (args: Record<string, unknown>) => {
       const ctx: Ctx = { store, session, log: (m) => process.stderr.write(`${m}\n`), cwd: process.cwd(), now: () => Date.now(), cache: new Cache(store), relogin: (e) => autoLogin(ctx, e), waitMs: MCP_LOGIN_WAIT_MS, mcp: true };
       const result = await serial(async () => { const r = await runOp(op, ctx, args ?? {}); await session.release(); return r; });
@@ -70,10 +72,10 @@ export function buildServer(session: Session, store: Store, opts: { only?: strin
 }
 
 /** fdu mcp：以 stdio 方式运行 MCP 服务（Claude Code、Codex、Cursor 等都支持） */
-export async function serveMcp(opts: { profile?: string; browser?: string; only?: string[] } = {}): Promise<void> {
+export async function serveMcp(opts: { profile?: string; browser?: string; only?: string[]; readOnly?: boolean } = {}): Promise<void> {
   const store = new Store(opts.profile);
   const session = new Session(store, { browserPath: opts.browser });
-  const server = buildServer(session, store, { only: opts.only });
+  const server = buildServer(session, store, { only: opts.only, readOnly: opts.readOnly });
   const shutdown = async () => { await session.close(); process.exit(0); };
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());
