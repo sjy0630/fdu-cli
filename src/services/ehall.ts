@@ -35,6 +35,22 @@ export interface EhallApp {
 
 const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
 const idStr = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? String(v) : str(v));
+const plainText = (v: unknown) => {
+  const s = str(v);
+  if (!s) return undefined;
+  const clean = s
+    .replace(/<br\s*\/?>|<\/(?:p|div|li|tr|h[1-6])>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n\s*\n+/g, '\n')
+    .trim();
+  return clean ? (clean.length > 400 ? `${clean.slice(0, 400)}…` : clean) : undefined;
+};
 
 function pickUrl(o: Record<string, unknown>): string | undefined {
   const extra = (o.extra_url && typeof o.extra_url === 'object' ? o.extra_url : {}) as Record<string, unknown>;
@@ -56,7 +72,7 @@ export function normalizeEhallApp(raw: unknown): EhallApp | null {
   if (!id && !url) return null;
   const category = str(o.cate_name) ?? str(o.category_name) ?? str(o.service_scene_name);
   const department = str(o.service_depart_name) ?? str(o.depart_name) ?? str(o.department_name);
-  const description = str(o.intro) ?? str(o.dsc) ?? str(o.description);
+  const description = plainText(o.intro) ?? plainText(o.dsc) ?? plainText(o.description);
   const inschoolOnly = Number(o.restrict_inschool) === 1 ? true : undefined;
   return {
     ...(id ? { id } : {}),

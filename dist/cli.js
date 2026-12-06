@@ -388,8 +388,9 @@ var Session = class {
     context.on("response", (res) => {
       if (apiResponses.length >= maxApi) return;
       const req = res.request();
-      if (req.method() !== "GET" || !["xhr", "fetch"].includes(req.resourceType())) return;
+      if (!["GET", "POST"].includes(req.method()) || !["xhr", "fetch"].includes(req.resourceType())) return;
       if (res.status() !== 200 || !/json/i.test(res.headers()["content-type"] ?? "")) return;
+      if (/\/(?:site|app)\/log(?:\?|$)/i.test(res.url())) return;
       pending.push(res.text().then((text2) => {
         if (text2.length > 2e5 || apiResponses.length >= maxApi) return;
         try {
@@ -404,12 +405,18 @@ var Session = class {
       context.on("page", (p) => {
         if (p !== page) void p.close();
       });
+      let loaded = false;
+      page.on("load", () => {
+        loaded = true;
+      });
       const timeoutMs = opts.timeoutMs ?? 25e3;
       const settleMs = opts.waitMs ?? 3e3;
       void page.goto(url, { waitUntil: "domcontentloaded", timeout: timeoutMs }).catch(() => void 0);
       const deadline = Date.now() + timeoutMs;
       let onUisSince = 0;
       let settledSince = 0;
+      let lastUrl = "";
+      let lastTextLen = 0;
       while (Date.now() < deadline) {
         await sleep(400);
         if (page.isClosed()) break;
@@ -417,11 +424,29 @@ var Session = class {
         if (!cur || cur === "about:blank") continue;
         if (isUisLoginUrl(cur)) {
           settledSince = 0;
+          lastUrl = cur;
           onUisSince ||= Date.now();
           if (Date.now() - onUisSince > (opts.stuckOnUisMs ?? 6e3)) throw new NeedLoginError(opts.platform ?? "jwfw", void 0, { url });
           continue;
         }
         onUisSince = 0;
+        if (cur !== lastUrl) {
+          lastUrl = cur;
+          settledSince = 0;
+          loaded = false;
+          continue;
+        }
+        const textLen = await page.evaluate("document.body ? document.body.innerText.trim().length : 0").then((v) => typeof v === "number" ? v : 0).catch(() => -1);
+        if (textLen < 0) {
+          settledSince = 0;
+          continue;
+        }
+        if (textLen !== lastTextLen) {
+          lastTextLen = textLen;
+          if (textLen > 0) settledSince = Date.now();
+          continue;
+        }
+        if (!loaded && textLen === 0) continue;
         settledSince ||= Date.now();
         if (Date.now() - settledSince >= settleMs) break;
       }
@@ -3681,6 +3706,12 @@ var EHALL_APPS_FALLBACK = [
 var XHR_HEADERS = { Accept: "application/json", "X-Requested-With": "XMLHttpRequest" };
 var str2 = (v) => typeof v === "string" && v.trim() ? v.trim() : void 0;
 var idStr = (v) => typeof v === "number" && Number.isFinite(v) ? String(v) : str2(v);
+var plainText = (v) => {
+  const s = str2(v);
+  if (!s) return void 0;
+  const clean3 = s.replace(/<br\s*\/?>|<\/(?:p|div|li|tr|h[1-6])>/gi, "\n").replace(/<[^>]+>/g, "").replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, '"').replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n").trim();
+  return clean3 ? clean3.length > 400 ? `${clean3.slice(0, 400)}\u2026` : clean3 : void 0;
+};
 function pickUrl(o) {
   const extra = o.extra_url && typeof o.extra_url === "object" ? o.extra_url : {};
   for (const raw of [o.url, extra.pc_url, extra.app_url, o.pc_url, o.app_url, o.service_url, o.link]) {
@@ -3699,7 +3730,7 @@ function normalizeEhallApp(raw) {
   if (!id && !url) return null;
   const category = str2(o.cate_name) ?? str2(o.category_name) ?? str2(o.service_scene_name);
   const department = str2(o.service_depart_name) ?? str2(o.depart_name) ?? str2(o.department_name);
-  const description = str2(o.intro) ?? str2(o.dsc) ?? str2(o.description);
+  const description = plainText(o.intro) ?? plainText(o.dsc) ?? plainText(o.description);
   const inschoolOnly = Number(o.restrict_inschool) === 1 ? true : void 0;
   return {
     ...id ? { id } : {},

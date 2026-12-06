@@ -327,8 +327,9 @@ export class Session {
     context.on('response', (res) => {
       if (apiResponses.length >= maxApi) return;
       const req = res.request();
-      if (req.method() !== 'GET' || !['xhr', 'fetch'].includes(req.resourceType())) return;
+      if (!['GET', 'POST'].includes(req.method()) || !['xhr', 'fetch'].includes(req.resourceType())) return;
       if (res.status() !== 200 || !/json/i.test(res.headers()['content-type'] ?? '')) return;
+      if (/\/(?:site|app)\/log(?:\?|$)/i.test(res.url())) return;
       pending.push(res.text().then((text) => {
         if (text.length > 200_000 || apiResponses.length >= maxApi) return;
         try {
@@ -340,12 +341,16 @@ export class Session {
     try {
       const page = await context.newPage();
       context.on('page', (p) => { if (p !== page) void p.close(); });
+      let loaded = false;
+      page.on('load', () => { loaded = true; });
       const timeoutMs = opts.timeoutMs ?? 25_000;
       const settleMs = opts.waitMs ?? 3_000;
       void page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => undefined);
       const deadline = Date.now() + timeoutMs;
       let onUisSince = 0;
       let settledSince = 0;
+      let lastUrl = '';
+      let lastTextLen = 0;
       while (Date.now() < deadline) {
         await sleep(400);
         if (page.isClosed()) break;
@@ -353,11 +358,28 @@ export class Session {
         if (!cur || cur === 'about:blank') continue;
         if (isUisLoginUrl(cur)) {
           settledSince = 0;
+          lastUrl = cur;
           onUisSince ||= Date.now();
           if (Date.now() - onUisSince > (opts.stuckOnUisMs ?? 6000)) throw new NeedLoginError(opts.platform ?? 'jwfw', undefined, { url });
           continue;
         }
         onUisSince = 0;
+        if (cur !== lastUrl) {
+          lastUrl = cur;
+          settledSince = 0;
+          loaded = false;
+          continue;
+        }
+        const textLen = await page.evaluate('document.body ? document.body.innerText.trim().length : 0')
+          .then((v) => (typeof v === 'number' ? v : 0))
+          .catch(() => -1);
+        if (textLen < 0) { settledSince = 0; continue; }
+        if (textLen !== lastTextLen) {
+          lastTextLen = textLen;
+          if (textLen > 0) settledSince = Date.now();
+          continue;
+        }
+        if (!loaded && textLen === 0) continue;
         settledSince ||= Date.now();
         if (Date.now() - settledSince >= settleMs) break;
       }
