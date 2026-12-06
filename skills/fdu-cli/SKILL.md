@@ -25,7 +25,7 @@ description: 查询复旦大学校园服务：eLearning 课程 / 作业 / DDL / 
 
 ## 隐私
 
-- `jw.grades`、`jw.gpa`、`jw.program`、`card.transactions`、`library.loans`、`library.history`、`mail.list`、`mail.read` 返回隐私数据（消费记录能看出用户的行踪和习惯）：只用来回答用户本人的问题。**不要**写进代码仓库、提交信息、日志、issue / PR，也不要贴到别的服务里。
+- `jw.grades`、`jw.gpa`、`jw.program`、`card.transactions`、`library.loans`、`library.history`、`ehall.read`、`mail.list`、`mail.read` 返回隐私数据（消费记录能看出用户的行踪和习惯）：只用来回答用户本人的问题。**不要**写进代码仓库、提交信息、日志、issue / PR，也不要贴到别的服务里。
 - 不要把 `~/.config/fdu-cli/`（Windows：`%APPDATA%\fdu-cli\`）里的文件读出来、复制或提交，那是登录凭证。
 - 树洞内容是匿名同学的个人看法：引用时说明来源和洞号，综合多条再下结论，不当作事实。
 
@@ -52,16 +52,17 @@ description: 查询复旦大学校园服务：eLearning 课程 / 作业 / DDL / 
 | 课程公告 | `fdu elearning announcements --days 7` |
 | 总结某节课讲了什么 | `fdu icourse search --keyword 数据结构` → `fdu icourse lectures --course <课程号> --playback` → `fdu icourse transcript --course <课程号> --lecture <讲次号>`；文字稿长时按 `nextOffset` 接着读 |
 | 教务处 / 院系通知 | `fdu notices list --source 教务处`，细节 `fdu notices read --url <链接>` |
-| 借的书什么时候到期 | `fdu library loans`（没登录图书馆时请用户在终端运行 `fdu library login`）；不能续借，续借请用户自己去图书馆网站 |
+| 借的书什么时候到期 | `fdu library loans`（会自动尝试复用复旦账号静默登录；走不通时请用户运行 `fdu library login`）；不能续借，续借请用户自己去图书馆网站 |
 | 选课：某门课谁开、几点、还有名额吗、讲什么怎么考 | `fdu jw lessons --keyword 数据结构`（下学期加 `--semester`）；教学大纲用结果里的 id：`fdu jw syllabus --lesson <id>`，或者 `--syllabus` 一起读前 5 个；再结合 `fdu danke reviews` 的评价给建议 |
 | 找论文 | `fdu library search --query "..." --year-from 2022`，只依据摘要总结，给出 DOI 或链接 |
 | 哪个图书馆人少 | `fdu library seats` |
-| 找教室自习 / 哪间教室合适 / 某间教室今天的安排 | `fdu rooms day --building H2`（H2 二教、HGX 光华楼……）：每间教室的楼层、座位、现在的状态、全天安排和空闲时段，按用户的需求（离哪近、要多大、要待到几点、避开下课人流）自己挑；全校先用 `fdu rooms day --brief` 看大概。只要空教室名单也可以用 `fdu rooms free`。需要登录时请用户运行 `fdu rooms login` |
+| 找教室自习 / 哪间教室合适 / 某间教室今天的安排 | `fdu rooms day --building H2`（H2 二教、HGX 光华楼……）：每间教室的楼层、座位、现在的状态、全天安排和空闲时段，按用户的需求（离哪近、要多大、要待到几点、避开下课人流）自己挑；全校先用 `fdu rooms day --brief` 看大概。只要空教室名单也可以用 `fdu rooms free`。会自动尝试静默单点登录，走不通时请用户运行 `fdu rooms login` |
 | 去哪吃饭 / 食堂人多吗 | `fdu canteen crowd --campus 邯郸`（只有用餐时段有数据，open 为 false 时照实告诉用户） |
 | 下一班校车几点 | `fdu bus schedule --from 邯郸 --to 江湾`（节假日加 `--holiday`），按 departAt 结合当前时间挑出最近的几班 |
 | 去哪打球 / 场馆还有空吗 | `fdu venue free --venue "北区 羽毛球" --days 3`（只能看，预约要用户自己去 booking.fudan.edu.cn） |
 | 校园卡 / 电费 | `fdu card balance`、`fdu dorm electricity` |
 | 这个月吃饭花了多少 | `fdu card transactions --from 2026-11-01 --limit 0`（只要统计，不要明细） |
+| 查其他 ehall 网上办事或校内系统（如体测、奖助学金、住宿等没有专用命令的） | 先 `fdu ehall apps --keyword 体测` 找入口链接，再 `fdu ehall read --url <链接>` 只读查看页面正文、表格和只读接口数据（校内纯内网加 `--webvpn`） |
 | 课程口碑 | `fdu danke search --keyword 数据结构` → `fdu danke reviews --id <course_group_id>` |
 | 树洞里怎么说 | `fdu hole search --keyword 食堂` → `fdu hole read --id <洞号>` |
 | 最近的邮件 | `fdu mail list --days 3`，正文 `fdu mail read --uid <uid>` |

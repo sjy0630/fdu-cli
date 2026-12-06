@@ -85,41 +85,80 @@ async function storageEntries(page: Page): Promise<[string, string][]> {
 const LIB_LOGIN_HINT = '运行 `fdu library login`，在打开的图书馆页面里登录一次（之后会记住）。';
 
 /**
- * 读借阅接口：优先用 fdu library login 时保存的令牌直接请求；
- * 没有保存的令牌时，退回在无界面浏览器里打开图书馆页面找令牌。
+ * 读借阅接口：优先用已保存的令牌直接请求；
+ * 没有令牌或已过期时，先用复旦账号在无界面浏览器里静默走一遍图书馆单点登录并保存新令牌；
+ * 只有复旦账号过期或需要二次验证时才要求弹窗登录。
  */
 async function withLibrary<T>(ctx: Ctx, work: (getJson: LibGetJson) => Promise<T>): Promise<T> {
   if (!ctx.session.hasState()) throw new NeedLoginError('jwfw');
+  let hadExpiredToken = false;
   const saved = ctx.store.readJson<LibraryTokenFile>(LIB_TOKEN);
   if (saved?.token) {
     if (saved.expiresAt && Date.parse(saved.expiresAt) < ctx.now()) {
       ctx.store.remove(LIB_TOKEN);
-      throw new FduError('NEED_LOGIN', '图书馆登录已过期。', LIB_LOGIN_HINT, { op: 'library.login' });
+      hadExpiredToken = true;
+    } else {
+      const headers = { access_token: saved.token, Accept: 'application/json', Origin: 'https://opac.fudan.edu.cn', Referer: OPAC };
+      const getJson: LibGetJson = async (url) => {
+        const r = await ctx.session.raw(url, { headers });
+        // 被网关拦下（不是数据）时改在浏览器里发
+        if (!/json/.test(r.contentType) && r.status !== 401) return ctx.session.browserFetch(url, { headers });
+        return r;
+      };
+      try { return await work(getJson); } catch (e) {
+        if (e instanceof FduError && e.code === 'NEED_LOGIN') {
+          ctx.store.remove(LIB_TOKEN);
+          hadExpiredToken = true;
+        } else throw e;
+      }
     }
-    const headers = { access_token: saved.token, Accept: 'application/json', Origin: 'https://opac.fudan.edu.cn', Referer: OPAC };
-    const getJson: LibGetJson = async (url) => {
-      const r = await ctx.session.raw(url, { headers });
-      // 被网关拦下（不是数据）时改在浏览器里发
-      if (!/json/.test(r.contentType) && r.status !== 401) return ctx.session.browserFetch(url, { headers });
-      return r;
-    };
-    try { return await work(getJson); } catch (e) {
-      if (e instanceof FduError && e.code === 'NEED_LOGIN') { ctx.store.remove(LIB_TOKEN); throw new FduError('NEED_LOGIN', '图书馆登录已过期。', LIB_LOGIN_HINT, { op: 'library.login' }); }
-      throw e;
-    }
+  }
+  if (typeof ctx.session.withPage !== 'function') {
+    throw new FduError('NEED_LOGIN', hadExpiredToken ? '图书馆登录已过期。' : '还没有登录图书馆。', LIB_LOGIN_HINT, { op: 'library.login' });
   }
   const started = Date.now();
   let result: { value: T } | undefined;
   let failure: unknown;
+  let listening = false;
+  let triggeredSso = false;
+  let capturedToken: string | undefined;
+  let capturedExpiresIn: number | undefined;
   await ctx.session.withPage(OPAC, async (page) => {
+    if (!listening) {
+      listening = true;
+      page.on('response', (res) => {
+        if (!res.url().includes('fdulspgw.fudan.edu.cn/alsp/open-api/') || res.status() !== 200) return;
+        if (res.url().includes('/oauth2/getToken')) {
+          void res.json().then((j: { data?: { access_token?: string; expires_in?: number } }) => {
+            if (typeof j?.data?.access_token === 'string') capturedToken = j.data.access_token;
+            if (typeof j?.data?.expires_in === 'number') capturedExpiresIn = j.data.expires_in;
+          }).catch(() => undefined);
+        }
+        const t = res.request().headers().access_token;
+        if (t && res.url().includes('/elib5/')) capturedToken = t;
+      });
+    }
     if (new URL(page.url()).hostname !== 'opac.fudan.edu.cn') return false;
-    const token = findLibraryToken(await storageEntries(page));
+    const token = capturedToken ?? findLibraryToken(await storageEntries(page));
     if (!token) {
-      // 网页应用可能还在加载、刷新令牌，等一会儿
-      if (Date.now() - started < 10_000) return false;
-      failure = new FduError('NEED_LOGIN', '还没有登录图书馆。', LIB_LOGIN_HINT, { op: 'library.login' });
+      // 首次打开未见令牌：尝试在无界面里触发一次统一身份认证跳转（复用已有复旦账号 Cookie）
+      if (!triggeredSso && Date.now() - started >= 1500) {
+        triggeredSso = true;
+        await page.evaluate(`(() => {
+          const el = [...document.querySelectorAll('a, button, span, div')].find((n) => /^(登录|统一身份认证登录|读者登录)$/.test((n.textContent || '').trim()));
+          if (el) el.click();
+        })()`).catch(() => undefined);
+        return false;
+      }
+      if (Date.now() - started < 18_000) return false;
+      failure = new FduError('NEED_LOGIN', '图书馆单点登录没有自动完成。', LIB_LOGIN_HINT, { op: 'library.login' });
       return true;
     }
+    ctx.store.writeJson(LIB_TOKEN, {
+      token,
+      savedAt: new Date(ctx.now()).toISOString(),
+      ...(capturedExpiresIn ? { expiresAt: new Date(ctx.now() + capturedExpiresIn * 1000).toISOString() } : {}),
+    });
     const getJson: LibGetJson = (url) => page.evaluate(async ([u, t]: string[]) => {
       const r = await fetch(u, { headers: { access_token: t, Accept: 'application/json' } });
       return { status: r.status, text: await r.text() };
@@ -136,13 +175,24 @@ async function withLibrary<T>(ctx: Ctx, work: (getJson: LibGetJson) => Promise<T
 }
 
 const ROOMS_LOGIN_HINT = '运行 `fdu rooms login`，在打开的窗口里登录一次空教室系统。';
+const ROOMS_AUTH_URL = /\/urp\/|authCenter|\/idp\//;
 
-/** 读一栋楼一天的「在线课表」（经 WebVPN，在浏览器里发请求） */
+/** 读一栋楼一天的「在线课表」（经 WebVPN，在浏览器里发请求）；遇到未登录时先静默走一遍单点登录 */
 async function roomsDayPage(ctx: Ctx, building: string, day: string): Promise<DayPage> {
   if (!ctx.session.hasState()) throw new NeedLoginError('jwfw');
   await ensureWebvpn(ctx.session);
-  const r = await ctx.session.browserFetch(dayPageUrl(building, day), { timeoutMs: 30_000 });
-  if (/\/urp\/|authCenter|\/idp\//.test(r.url)) throw new FduError('NEED_LOGIN', '空教室系统需要登录。', ROOMS_LOGIN_HINT, { op: 'rooms.login' });
+  const target = dayPageUrl(building, day);
+  let r = await ctx.session.browserFetch(target, { timeoutMs: 30_000 });
+  if (ROOMS_AUTH_URL.test(r.url)) {
+    // 先尝试复用已有 UIS 会话在无界面浏览器里静默走完单点登录
+    let silentOk = false;
+    await ctx.session.withPage(toWebvpnUrl(`${ROOMS_ORIGIN}/day.asp?b=H2`), (_page, html) => (silentOk = /statusTable_1/.test(html) && /td001/.test(html)), { headless: true, timeoutMs: 20_000, platform: 'jwfw' }).catch(() => undefined);
+    if (silentOk) {
+      await ctx.session.save().catch(() => undefined);
+      r = await ctx.session.browserFetch(target, { timeoutMs: 30_000 });
+    }
+    if (ROOMS_AUTH_URL.test(r.url)) throw new FduError('NEED_LOGIN', '空教室系统需要登录。', ROOMS_LOGIN_HINT, { op: 'rooms.login' });
+  }
   if (/webvpn\.fudan\.edu\.cn\/login/.test(r.url)) {
     ctx.session.webvpnAliveAt = undefined;
     throw new FduError('NEED_LOGIN', 'WebVPN 登录已过期。', '运行 `fdu login --webvpn`。', { op: 'auth.login', args: { webvpn: true } });

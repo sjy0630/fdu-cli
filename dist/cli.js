@@ -371,6 +371,83 @@ var Session = class {
     if (!ok && !html) throw new FduError("UPSTREAM", "\u9875\u9762\u6CA1\u6709\u52A0\u8F7D\u51FA\u6765\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002");
     return html;
   }
+  /**
+   * 在无界面浏览器里只读打开页面：自动走完统一身份认证跳转，等前端脚本和异步数据加载一小会儿，
+   * 返回最终地址、标题、整页 HTML（含同源 iframe）以及页面加载期间发出的只读 GET JSON 响应。
+   * 停在统一身份认证登录页超过 stuckOnUisMs 时抛出 NeedLoginError。
+   */
+  async inspectPage(url, opts = {}) {
+    if (!this.hasState() && !this.fromBrowser) throw new NeedLoginError(opts.platform ?? "jwfw", void 0, { url });
+    const started = Date.now();
+    await this.dropBrowserPage();
+    const browser = this.browser ??= await this.launch(true);
+    const context = await browser.newContext({ storageState: await this.state(), proxy: proxyFromEnv(), userAgent: UA, viewport: { width: 1280, height: 900 } });
+    const apiResponses = [];
+    const maxApi = opts.maxApi ?? 15;
+    const pending = [];
+    context.on("response", (res) => {
+      if (apiResponses.length >= maxApi) return;
+      const req = res.request();
+      if (req.method() !== "GET" || !["xhr", "fetch"].includes(req.resourceType())) return;
+      if (res.status() !== 200 || !/json/i.test(res.headers()["content-type"] ?? "")) return;
+      pending.push(res.text().then((text2) => {
+        if (text2.length > 2e5 || apiResponses.length >= maxApi) return;
+        try {
+          const u = new URL(res.url());
+          apiResponses.push({ url: `${u.origin}${u.pathname}`, data: JSON.parse(text2) });
+        } catch {
+        }
+      }).catch(() => void 0));
+    });
+    try {
+      const page = await context.newPage();
+      context.on("page", (p) => {
+        if (p !== page) void p.close();
+      });
+      const timeoutMs = opts.timeoutMs ?? 25e3;
+      const settleMs = opts.waitMs ?? 3e3;
+      void page.goto(url, { waitUntil: "domcontentloaded", timeout: timeoutMs }).catch(() => void 0);
+      const deadline = Date.now() + timeoutMs;
+      let onUisSince = 0;
+      let settledSince = 0;
+      while (Date.now() < deadline) {
+        await sleep(400);
+        if (page.isClosed()) break;
+        const cur = page.url();
+        if (!cur || cur === "about:blank") continue;
+        if (isUisLoginUrl(cur)) {
+          settledSince = 0;
+          onUisSince ||= Date.now();
+          if (Date.now() - onUisSince > (opts.stuckOnUisMs ?? 6e3)) throw new NeedLoginError(opts.platform ?? "jwfw", void 0, { url });
+          continue;
+        }
+        onUisSince = 0;
+        settledSince ||= Date.now();
+        if (Date.now() - settledSince >= settleMs) break;
+      }
+      await Promise.all(pending);
+      const finalUrl = page.url() || url;
+      if (isUisLoginUrl(finalUrl)) throw new NeedLoginError(opts.platform ?? "jwfw", void 0, { url });
+      const title = await page.title().catch(() => "");
+      const html = await page.evaluate(`(() => {
+        const parts = [document.documentElement.outerHTML];
+        for (const f of document.querySelectorAll('iframe')) { try { if (f.contentDocument) parts.push(f.contentDocument.documentElement.outerHTML); } catch {} }
+        return parts.join('\\n');
+      })()`).then((v) => String(v ?? "")).catch(() => "");
+      const state = await context.storageState();
+      const old = this.ctx;
+      this.ctx = await request.newContext({ storageState: state, userAgent: UA, timeout: 2e4, proxy: proxyFromEnv() });
+      if (old) setTimeout(() => {
+        void old.dispose().catch(() => void 0);
+      }, 3e4).unref();
+      this.dirty = true;
+      this.fromBrowser = true;
+      debugTime("\u53EA\u8BFB\u6253\u5F00\u9875\u9762", url, started);
+      return { url: finalUrl, title, html, apiResponses };
+    } finally {
+      await context.close().catch(() => void 0);
+    }
+  }
   /** 校内系统的读取接口（给各服务模块用） */
   reader(platform) {
     return {
@@ -597,7 +674,7 @@ var Cache = class {
 // src/mcp.ts
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { z as z10 } from "zod";
+import { z as z11 } from "zod";
 
 // src/ops/auth.ts
 import { accessSync, constants as fsConstants, existsSync as existsSync3, mkdirSync as mkdirSync2, readFileSync as readFileSync2, statSync as statSync2, writeFileSync as writeFileSync2 } from "node:fs";
@@ -2404,39 +2481,74 @@ async function storageEntries(page) {
 var LIB_LOGIN_HINT = "\u8FD0\u884C `fdu library login`\uFF0C\u5728\u6253\u5F00\u7684\u56FE\u4E66\u9986\u9875\u9762\u91CC\u767B\u5F55\u4E00\u6B21\uFF08\u4E4B\u540E\u4F1A\u8BB0\u4F4F\uFF09\u3002";
 async function withLibrary(ctx, work) {
   if (!ctx.session.hasState()) throw new NeedLoginError("jwfw");
+  let hadExpiredToken = false;
   const saved = ctx.store.readJson(LIB_TOKEN);
   if (saved?.token) {
     if (saved.expiresAt && Date.parse(saved.expiresAt) < ctx.now()) {
       ctx.store.remove(LIB_TOKEN);
-      throw new FduError("NEED_LOGIN", "\u56FE\u4E66\u9986\u767B\u5F55\u5DF2\u8FC7\u671F\u3002", LIB_LOGIN_HINT, { op: "library.login" });
-    }
-    const headers = { access_token: saved.token, Accept: "application/json", Origin: "https://opac.fudan.edu.cn", Referer: OPAC };
-    const getJson = async (url) => {
-      const r = await ctx.session.raw(url, { headers });
-      if (!/json/.test(r.contentType) && r.status !== 401) return ctx.session.browserFetch(url, { headers });
-      return r;
-    };
-    try {
-      return await work(getJson);
-    } catch (e) {
-      if (e instanceof FduError && e.code === "NEED_LOGIN") {
-        ctx.store.remove(LIB_TOKEN);
-        throw new FduError("NEED_LOGIN", "\u56FE\u4E66\u9986\u767B\u5F55\u5DF2\u8FC7\u671F\u3002", LIB_LOGIN_HINT, { op: "library.login" });
+      hadExpiredToken = true;
+    } else {
+      const headers = { access_token: saved.token, Accept: "application/json", Origin: "https://opac.fudan.edu.cn", Referer: OPAC };
+      const getJson = async (url) => {
+        const r = await ctx.session.raw(url, { headers });
+        if (!/json/.test(r.contentType) && r.status !== 401) return ctx.session.browserFetch(url, { headers });
+        return r;
+      };
+      try {
+        return await work(getJson);
+      } catch (e) {
+        if (e instanceof FduError && e.code === "NEED_LOGIN") {
+          ctx.store.remove(LIB_TOKEN);
+          hadExpiredToken = true;
+        } else throw e;
       }
-      throw e;
     }
+  }
+  if (typeof ctx.session.withPage !== "function") {
+    throw new FduError("NEED_LOGIN", hadExpiredToken ? "\u56FE\u4E66\u9986\u767B\u5F55\u5DF2\u8FC7\u671F\u3002" : "\u8FD8\u6CA1\u6709\u767B\u5F55\u56FE\u4E66\u9986\u3002", LIB_LOGIN_HINT, { op: "library.login" });
   }
   const started = Date.now();
   let result;
   let failure;
+  let listening = false;
+  let triggeredSso = false;
+  let capturedToken;
+  let capturedExpiresIn;
   await ctx.session.withPage(OPAC, async (page) => {
+    if (!listening) {
+      listening = true;
+      page.on("response", (res) => {
+        if (!res.url().includes("fdulspgw.fudan.edu.cn/alsp/open-api/") || res.status() !== 200) return;
+        if (res.url().includes("/oauth2/getToken")) {
+          void res.json().then((j) => {
+            if (typeof j?.data?.access_token === "string") capturedToken = j.data.access_token;
+            if (typeof j?.data?.expires_in === "number") capturedExpiresIn = j.data.expires_in;
+          }).catch(() => void 0);
+        }
+        const t = res.request().headers().access_token;
+        if (t && res.url().includes("/elib5/")) capturedToken = t;
+      });
+    }
     if (new URL(page.url()).hostname !== "opac.fudan.edu.cn") return false;
-    const token = findLibraryToken(await storageEntries(page));
+    const token = capturedToken ?? findLibraryToken(await storageEntries(page));
     if (!token) {
-      if (Date.now() - started < 1e4) return false;
-      failure = new FduError("NEED_LOGIN", "\u8FD8\u6CA1\u6709\u767B\u5F55\u56FE\u4E66\u9986\u3002", LIB_LOGIN_HINT, { op: "library.login" });
+      if (!triggeredSso && Date.now() - started >= 1500) {
+        triggeredSso = true;
+        await page.evaluate(`(() => {
+          const el = [...document.querySelectorAll('a, button, span, div')].find((n) => /^(\u767B\u5F55|\u7EDF\u4E00\u8EAB\u4EFD\u8BA4\u8BC1\u767B\u5F55|\u8BFB\u8005\u767B\u5F55)$/.test((n.textContent || '').trim()));
+          if (el) el.click();
+        })()`).catch(() => void 0);
+        return false;
+      }
+      if (Date.now() - started < 18e3) return false;
+      failure = new FduError("NEED_LOGIN", "\u56FE\u4E66\u9986\u5355\u70B9\u767B\u5F55\u6CA1\u6709\u81EA\u52A8\u5B8C\u6210\u3002", LIB_LOGIN_HINT, { op: "library.login" });
       return true;
     }
+    ctx.store.writeJson(LIB_TOKEN, {
+      token,
+      savedAt: new Date(ctx.now()).toISOString(),
+      ...capturedExpiresIn ? { expiresAt: new Date(ctx.now() + capturedExpiresIn * 1e3).toISOString() } : {}
+    });
     const getJson = (url) => page.evaluate(async ([u, t]) => {
       const r = await fetch(u, { headers: { access_token: t, Accept: "application/json" } });
       return { status: r.status, text: await r.text() };
@@ -2454,11 +2566,21 @@ async function withLibrary(ctx, work) {
   return result.value;
 }
 var ROOMS_LOGIN_HINT = "\u8FD0\u884C `fdu rooms login`\uFF0C\u5728\u6253\u5F00\u7684\u7A97\u53E3\u91CC\u767B\u5F55\u4E00\u6B21\u7A7A\u6559\u5BA4\u7CFB\u7EDF\u3002";
+var ROOMS_AUTH_URL = /\/urp\/|authCenter|\/idp\//;
 async function roomsDayPage(ctx, building, day) {
   if (!ctx.session.hasState()) throw new NeedLoginError("jwfw");
   await ensureWebvpn(ctx.session);
-  const r = await ctx.session.browserFetch(dayPageUrl(building, day), { timeoutMs: 3e4 });
-  if (/\/urp\/|authCenter|\/idp\//.test(r.url)) throw new FduError("NEED_LOGIN", "\u7A7A\u6559\u5BA4\u7CFB\u7EDF\u9700\u8981\u767B\u5F55\u3002", ROOMS_LOGIN_HINT, { op: "rooms.login" });
+  const target = dayPageUrl(building, day);
+  let r = await ctx.session.browserFetch(target, { timeoutMs: 3e4 });
+  if (ROOMS_AUTH_URL.test(r.url)) {
+    let silentOk = false;
+    await ctx.session.withPage(toWebvpnUrl(`${ROOMS_ORIGIN}/day.asp?b=H2`), (_page, html) => silentOk = /statusTable_1/.test(html) && /td001/.test(html), { headless: true, timeoutMs: 2e4, platform: "jwfw" }).catch(() => void 0);
+    if (silentOk) {
+      await ctx.session.save().catch(() => void 0);
+      r = await ctx.session.browserFetch(target, { timeoutMs: 3e4 });
+    }
+    if (ROOMS_AUTH_URL.test(r.url)) throw new FduError("NEED_LOGIN", "\u7A7A\u6559\u5BA4\u7CFB\u7EDF\u9700\u8981\u767B\u5F55\u3002", ROOMS_LOGIN_HINT, { op: "rooms.login" });
+  }
   if (/webvpn\.fudan\.edu\.cn\/login/.test(r.url)) {
     ctx.session.webvpnAliveAt = void 0;
     throw new FduError("NEED_LOGIN", "WebVPN \u767B\u5F55\u5DF2\u8FC7\u671F\u3002", "\u8FD0\u884C `fdu login --webvpn`\u3002", { op: "auth.login", args: { webvpn: true } });
@@ -3544,9 +3666,276 @@ var COMMUNITY_OPS = [
   })
 ];
 
+// src/ops/ehall.ts
+import { z as z5 } from "zod";
+
+// src/services/ehall.ts
+import { load as load6 } from "cheerio";
+var EHALL_HOME = "https://ehall.fudan.edu.cn/";
+var NAV_JUNK = /^(首页|登录|退出|注销|帮助|更多|返回|全部|上一页|下一页|查看详情|个人中心|消息中心|待办|我的收藏|english|中文)$/i;
+var BAD_PATH = /(?:\/login|\/logout|\.(?:css|js|png|jpe?g|gif|svg|ico|woff2?))(?:\?|$)/i;
+var str2 = (v) => typeof v === "string" && v.trim() ? v.trim() : void 0;
+function resolveFudanUrl(raw, base) {
+  if (!raw || raw.startsWith("#") || /^javascript:/i.test(raw)) return void 0;
+  try {
+    const u = new URL(raw, base);
+    if (!/^https?:$/.test(u.protocol)) return void 0;
+    if (!(u.hostname === "fudan.edu.cn" || u.hostname.endsWith(".fudan.edu.cn"))) return void 0;
+    if (BAD_PATH.test(u.pathname)) return void 0;
+    u.hash = "";
+    return u.href;
+  } catch {
+    return void 0;
+  }
+}
+function appsFromJson(data, base, out, depth = 0) {
+  if (!data || depth > 5) return;
+  if (Array.isArray(data)) {
+    for (const item of data) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const o = item;
+      const name = str2(o.name) ?? str2(o.title) ?? str2(o.serviceName) ?? str2(o.appName) ?? str2(o.fwmc) ?? str2(o.displayName);
+      const id = str2(o.id) ?? str2(o.wid) ?? str2(o.appId) ?? str2(o.serviceId) ?? (typeof o.appId === "number" ? String(o.appId) : void 0);
+      const rawUrl = str2(o.url) ?? str2(o.serviceUrl) ?? str2(o.appUrl) ?? str2(o.fwdz) ?? str2(o.link) ?? str2(o.pcUrl) ?? str2(o.href) ?? (id && /^\d{4,}$/.test(id) ? `https://ehall.fudan.edu.cn/appShow?appId=${id}` : void 0);
+      const url = resolveFudanUrl(rawUrl, base);
+      if (name && url && name.length >= 2 && name.length <= 60 && !NAV_JUNK.test(name)) {
+        out.push({
+          ...id ? { id } : {},
+          name,
+          category: str2(o.category) ?? str2(o.categoryName) ?? str2(o.typeName) ?? str2(o.fwfl),
+          department: str2(o.department) ?? str2(o.departmentName) ?? str2(o.deptName) ?? str2(o.zgdw),
+          url,
+          description: str2(o.description) ?? str2(o.summary) ?? str2(o.fwjj)
+        });
+      } else {
+        appsFromJson(item, base, out, depth + 1);
+      }
+    }
+    return;
+  }
+  if (typeof data === "object") {
+    for (const v of Object.values(data)) appsFromJson(v, base, out, depth + 1);
+  }
+}
+function appsFromHtml(html, base, out) {
+  const $ = load6(html);
+  $("script, style, noscript").remove();
+  $("a[href]").each((_, el) => {
+    const a = $(el);
+    const url = resolveFudanUrl(a.attr("href"), base);
+    if (!url || url === base) return;
+    const name = (a.attr("title") || a.text()).replace(/\s+/g, " ").trim();
+    if (name.length < 2 || name.length > 40 || NAV_JUNK.test(name)) return;
+    out.push({ name, url });
+  });
+}
+function extractEhallApps(snapshot) {
+  const raw = [];
+  for (const res of snapshot.apiResponses ?? []) appsFromJson(res.data, snapshot.url, raw);
+  appsFromHtml(snapshot.html, snapshot.url, raw);
+  const byUrl = /* @__PURE__ */ new Map();
+  for (const app of raw) {
+    const prev = byUrl.get(app.url);
+    if (!prev || !prev.department && app.department || !prev.category && app.category) byUrl.set(app.url, app);
+  }
+  return [...byUrl.values()].sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+}
+function filterEhallApps(apps, opts = {}) {
+  const words = (opts.keyword ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const cat = opts.category?.trim().toLowerCase();
+  const limit = opts.limit ?? 30;
+  return apps.filter((a) => {
+    if (cat && !(a.category ?? "").toLowerCase().includes(cat)) return false;
+    if (!words.length) return true;
+    const hay = `${a.name} ${a.category ?? ""} ${a.department ?? ""} ${a.description ?? ""}`.toLowerCase();
+    return words.every((w) => hay.includes(w));
+  }).slice(0, limit);
+}
+
+// src/services/page-read.ts
+import { load as load7 } from "cheerio";
+var FUDAN_HOST = (h) => h === "fudan.edu.cn" || h.endsWith(".fudan.edu.cn");
+var CAMPUS_IP = (h) => /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+var SECRET_KEY = /(?:^|_|-)(?:token|secret|password|passwd|cookie|session|ticket|csrf|auth)(?:$|_|-)/i;
+function resolveCampusUrl(raw, opts = {}) {
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new FduError("BAD_ARGS", `\u4E0D\u662F\u6709\u6548\u7684\u7F51\u5740\uFF1A${raw}`);
+  }
+  if (!/^https?:$/.test(u.protocol)) throw new FduError("BAD_ARGS", "\u53EA\u652F\u6301 http / https \u7F51\u5740\u3002");
+  if (u.username || u.password) throw new FduError("BAD_ARGS", "\u7F51\u5740\u91CC\u4E0D\u80FD\u5E26\u7528\u6237\u540D\u6216\u5BC6\u7801\u3002");
+  if (u.hostname === WEBVPN_HOST) return { targetUrl: u.href, viaWebvpn: true };
+  if (opts.webvpn) {
+    if (!FUDAN_HOST(u.hostname) && !CAMPUS_IP(u.hostname)) {
+      throw new FduError("BAD_ARGS", "\u53EA\u80FD\u8BFB\u53D6\u590D\u65E6\u7F51\u7AD9\uFF08*.fudan.edu.cn\uFF09\u6216\u6821\u56ED\u5185\u7F51\uFF0810.x.x.x\uFF09\u9875\u9762\u3002");
+    }
+    return { targetUrl: toWebvpnUrl(u.href), viaWebvpn: true };
+  }
+  if (!FUDAN_HOST(u.hostname)) {
+    throw new FduError("BAD_ARGS", "\u53EA\u80FD\u8BFB\u53D6\u590D\u65E6\u7F51\u7AD9\uFF08*.fudan.edu.cn\uFF09\u4E0A\u7684\u9875\u9762\u3002", "\u5982\u679C\u8FD9\u662F\u6821\u56ED\u5185\u7F51\u5730\u5740\uFF0810.x.x.x\uFF09\uFF0C\u52A0\u4E0A --webvpn\u3002");
+  }
+  return { targetUrl: u.href, viaWebvpn: false };
+}
+function isAllowedCampusUrl(raw) {
+  try {
+    const u = new URL(raw);
+    return /^https?:$/.test(u.protocol) && FUDAN_HOST(u.hostname);
+  } catch {
+    return false;
+  }
+}
+function cleanLine(s) {
+  return s.replace(/[\t\u00a0 ]+/g, " ").trim();
+}
+function trimJson(v, depth = 0) {
+  if (v === null || v === void 0 || typeof v === "boolean" || typeof v === "number") return v;
+  if (typeof v === "string") return v.length > 500 ? `${v.slice(0, 500)}\u2026` : v;
+  if (depth >= 5) return "\u2026";
+  if (Array.isArray(v)) {
+    const head = v.slice(0, 30).map((x) => trimJson(x, depth + 1));
+    return v.length > 30 ? [...head, `\u2026\uFF08\u5171 ${v.length} \u9879\uFF09`] : head;
+  }
+  if (typeof v === "object") {
+    const out = {};
+    let count = 0;
+    for (const [k, val] of Object.entries(v)) {
+      if (SECRET_KEY.test(k)) continue;
+      if (++count > 40) {
+        out["\u2026"] = "\u5176\u4F59\u5B57\u6BB5\u5DF2\u7701\u7565";
+        break;
+      }
+      out[k] = trimJson(val, depth + 1);
+    }
+    return out;
+  }
+  return void 0;
+}
+function extractPage(snapshot, opts = {}) {
+  const maxChars = opts.maxChars ?? 2e4;
+  const $ = load7(snapshot.html);
+  const title = cleanLine(snapshot.title || $("title").first().text() || $("h1").first().text() || "");
+  $("script, style, noscript, svg, template").remove();
+  const tables = [];
+  $("table").each((_, tbl) => {
+    if (tables.length >= 20) return;
+    const trs = $(tbl).find("tr").toArray();
+    if (!trs.length) return;
+    const allRows = [];
+    for (const tr of trs.slice(0, 101)) {
+      const cells = $(tr).children("th, td").map((_i, c) => cleanLine($(c).text())).get();
+      if (cells.some(Boolean)) allRows.push(cells);
+    }
+    if (!allRows.length) return;
+    const firstIsHeader = $(trs[0]).children("th").length > 0 || allRows.length > 1;
+    const headers = firstIsHeader ? allRows[0] : [];
+    const rows = firstIsHeader ? allRows.slice(1, 100) : allRows.slice(0, 100);
+    if (headers.length + rows.length >= 2) tables.push({ headers, rows });
+  });
+  const seenLinks = /* @__PURE__ */ new Set();
+  const links = [];
+  const baseHref = snapshot.url.split("#")[0];
+  $("a[href]").each((_, a) => {
+    if (links.length >= 50) return;
+    const href = $(a).attr("href")?.trim();
+    if (!href || href.startsWith("#") || /^javascript:/i.test(href)) return;
+    let abs;
+    try {
+      abs = new URL(href, snapshot.url);
+    } catch {
+      return;
+    }
+    if (!/^https?:$/.test(abs.protocol) || !FUDAN_HOST(abs.hostname)) return;
+    abs.hash = "";
+    if (abs.href === baseHref || seenLinks.has(abs.href)) return;
+    const label = cleanLine($(a).text() || $(a).attr("title") || "");
+    if (label.length < 2) return;
+    seenLinks.add(abs.href);
+    links.push({ text: label.slice(0, 80), url: abs.href });
+  });
+  $("br").replaceWith("\n");
+  $("p, div, li, tr, h1, h2, h3, h4, h5, h6, section, article, dt, dd").each((_, el) => {
+    $(el).append("\n");
+  });
+  const rawText = $("body").text().split("\n").map(cleanLine).filter(Boolean).join("\n").replace(/\n{3,}/g, "\n\n");
+  const truncated = rawText.length > maxChars;
+  const text2 = truncated ? rawText.slice(0, maxChars) : rawText;
+  const apiData = [];
+  let apiBudget = 16e3;
+  for (const item of snapshot.apiResponses ?? []) {
+    if (apiBudget <= 0) break;
+    const trimmed = trimJson(item.data);
+    const size = JSON.stringify(trimmed)?.length ?? 0;
+    if (size <= 2) continue;
+    if (size > apiBudget && apiData.length > 0) continue;
+    apiData.push({ url: item.url, data: trimmed });
+    apiBudget -= size;
+  }
+  return {
+    url: snapshot.url,
+    title,
+    text: text2,
+    ...truncated ? { truncated: true } : {},
+    tables,
+    links,
+    ...apiData.length ? { apiData } : {}
+  };
+}
+
+// src/ops/ehall.ts
+var EHALL_OPS = [
+  op({
+    name: "ehall.apps",
+    summary: "\u641C\u7D22\u590D\u65E6\u7F51\u4E0A\u529E\u4E8B\u670D\u52A1\u5927\u5385\uFF08ehall\uFF09\u7684\u670D\u52A1\u548C\u5E94\u7528\u5165\u53E3\uFF08\u540D\u79F0\u3001\u5206\u7C7B\u3001\u90E8\u95E8\u3001\u94FE\u63A5\uFF09\uFF1B\u590D\u7528\u590D\u65E6\u8D26\u53F7\u767B\u5F55\uFF0C\u53EA\u8BFB\u3002\u627E\u5230\u5165\u53E3\u540E\u53EF\u7528 `fdu ehall read --url <\u94FE\u63A5>` \u67E5\u770B\u5185\u5BB9\u3002",
+    login: "uis",
+    effect: "read",
+    params: {
+      keyword: z5.string().optional().describe("\u5173\u952E\u8BCD\uFF08\u591A\u4E2A\u8BCD\u7528\u7A7A\u683C\u5206\u5F00\uFF09\uFF0C\u5982\u300C\u5956\u5B66\u91D1\u300D\u300C\u4F53\u6D4B\u300D\u300C\u4F4F\u5BBF\u300D"),
+      category: z5.string().optional().describe("\u53EA\u770B\u67D0\u4E2A\u5206\u7C7B"),
+      limit: int("\u6700\u591A\u8FD4\u56DE\u51E0\u6761\uFF0C\u9ED8\u8BA4 30", 1, 200)
+    },
+    examples: ["fdu ehall apps --keyword \u4F53\u6D4B", "fdu ehall apps --keyword \u5956\u5B66\u91D1 --limit 10"],
+    async run(ctx, a) {
+      const snap = await ctx.session.inspectPage(EHALL_HOME, { waitMs: 3500, timeoutMs: 3e4, platform: "jwfw", maxApi: 20 });
+      const all = extractEhallApps(snap);
+      const apps = filterEhallApps(all, { keyword: a.keyword, category: a.category, limit: a.limit ?? 30 });
+      return {
+        url: snap.url,
+        total: all.length,
+        apps,
+        ...all.length === 0 ? { note: "\u6CA1\u6709\u4ECE ehall \u9996\u9875\u63D0\u53D6\u5230\u670D\u52A1\u5217\u8868\uFF1B\u53EF\u4EE5\u8FD0\u884C `fdu dev capture --url https://ehall.fudan.edu.cn` \u53CD\u9988\u9875\u9762\u7ED3\u6784\u3002" } : {}
+      };
+    }
+  }),
+  op({
+    name: "ehall.read",
+    summary: "\u901A\u7528\u53EA\u8BFB\u9875\u9762\u8BFB\u53D6\uFF1A\u7528\u590D\u65E6\u8D26\u53F7\u4F1A\u8BDD\u5728\u65E0\u754C\u9762\u6D4F\u89C8\u5668\u91CC\u6253\u5F00\u4EFB\u610F\u590D\u65E6\u6821\u5185\u9875\u9762\uFF08*.fudan.edu.cn\uFF0C\u6216\u52A0 --webvpn \u8BBF\u95EE\u6821\u56ED\u5185\u7F51\uFF09\uFF0C\u63D0\u53D6\u6807\u9898\u3001\u6B63\u6587\u3001\u8868\u683C\u3001\u7AD9\u5185\u94FE\u63A5\u4EE5\u53CA\u9875\u9762\u52A0\u8F7D\u5230\u7684\u53EA\u8BFB GET JSON \u6570\u636E\u3002\u53EA\u770B\uFF0C\u4E0D\u70B9\u51FB\u3001\u4E0D\u63D0\u4EA4\u3002",
+    login: "uis",
+    effect: "read",
+    sensitive: true,
+    params: {
+      url: z5.string().url().describe("\u8981\u8BFB\u53D6\u7684\u590D\u65E6\u6821\u5185\u9875\u9762\u5730\u5740\uFF08\u5982 ehall.apps \u8FD4\u56DE\u7684\u94FE\u63A5\uFF09"),
+      webvpn: flag("\u7ECF WebVPN \u8BBF\u95EE\uFF08\u6821\u5916\u8BBF\u95EE\u7EAF\u5185\u7F51\u6216 10.x.x.x \u5730\u5740\u65F6\u4F7F\u7528\uFF09"),
+      wait: int("\u7B49\u9875\u9762\u5F02\u6B65\u6570\u636E\u52A0\u8F7D\u51E0\u79D2\uFF0C\u9ED8\u8BA4 3", 1, 15),
+      maxChars: int("\u6B63\u6587\u6700\u591A\u8FD4\u56DE\u591A\u5C11\u5B57\uFF0C\u9ED8\u8BA4 20000", 1e3, 1e5)
+    },
+    examples: ["fdu ehall read --url https://ehall.fudan.edu.cn/...", "fdu ehall read --url http://10.64.130.6/day.asp?b=H2 --webvpn"],
+    async run(ctx, a) {
+      const { targetUrl, viaWebvpn } = resolveCampusUrl(a.url, { webvpn: a.webvpn });
+      if (viaWebvpn) await ensureWebvpn(ctx.session);
+      const snap = await ctx.session.inspectPage(targetUrl, { waitMs: (a.wait ?? 3) * 1e3, timeoutMs: 3e4, platform: "jwfw" });
+      if (!isAllowedCampusUrl(snap.url)) {
+        throw new FduError("BAD_ARGS", "\u8FD9\u4E2A\u94FE\u63A5\u8DF3\u8F6C\u5230\u4E86\u590D\u65E6\u4EE5\u5916\u7684\u7F51\u7AD9\uFF0C\u5DF2\u505C\u6B62\u8BFB\u53D6\u3002");
+      }
+      return extractPage(snap, { maxChars: a.maxChars ?? 2e4 });
+    }
+  })
+];
+
 // src/ops/elearning.ts
 import { mkdirSync as mkdirSync3, writeFileSync as writeFileSync3 } from "node:fs";
-import { z as z5 } from "zod";
+import { z as z6 } from "zod";
 
 // src/services/elearning.ts
 function isAssignmentDone(a) {
@@ -3794,7 +4183,7 @@ var ELEARNING_OPS = [
     summary: "\u4F5C\u4E1A\u5217\u8868\uFF1A\u622A\u6B62\u65F6\u95F4\uFF08\u542B\u4E0A\u6D77\u65F6\u95F4\uFF09\u3001\u662F\u5426\u5DF2\u63D0\u4EA4\u3002\u4E0D\u4F20\u8BFE\u7A0B\u65F6\u5217\u51FA\u5168\u90E8\u8BFE\u7A0B\u3002",
     login: "uis",
     effect: "read",
-    params: { course: z5.string().optional().describe("\u8BFE\u7A0B id \u6216\u540D\u79F0\u5173\u952E\u8BCD"), pending: flag("\u53EA\u770B\u8FD8\u6CA1\u4EA4\u7684") },
+    params: { course: z6.string().optional().describe("\u8BFE\u7A0B id \u6216\u540D\u79F0\u5173\u952E\u8BCD"), pending: flag("\u53EA\u770B\u8FD8\u6CA1\u4EA4\u7684") },
     examples: ["fdu elearning assignments --course \u6570\u636E\u7ED3\u6784", "fdu elearning assignments --pending"],
     async run(ctx, a) {
       const list2 = await assignmentsOf(ctx, await resolveCourses(ctx, a.course));
@@ -3822,7 +4211,7 @@ var ELEARNING_OPS = [
     summary: "\u8BFE\u7A0B\u516C\u544A\uFF08\u9ED8\u8BA4\u6700\u8FD1 14 \u5929\uFF09\u3002",
     login: "uis",
     effect: "read",
-    params: { course: z5.string().optional().describe("\u8BFE\u7A0B id \u6216\u540D\u79F0\u5173\u952E\u8BCD"), days: int("\u6700\u8FD1\u51E0\u5929\uFF0C\u9ED8\u8BA4 14", 1, 365) },
+    params: { course: z6.string().optional().describe("\u8BFE\u7A0B id \u6216\u540D\u79F0\u5173\u952E\u8BCD"), days: int("\u6700\u8FD1\u51E0\u5929\uFF0C\u9ED8\u8BA4 14", 1, 365) },
     async run(ctx, a) {
       const courses = await resolveCourses(ctx, a.course);
       const since = new Date(ctx.now() - (a.days ?? 14) * DAY).toISOString();
@@ -3836,7 +4225,7 @@ var ELEARNING_OPS = [
     summary: "\u67D0\u95E8\u8BFE\u7684\u8BFE\u4EF6\u548C\u6587\u4EF6\uFF08id\u3001\u6587\u4EF6\u540D\u3001\u5927\u5C0F\u3001\u6240\u5728\u6587\u4EF6\u5939\uFF09\u3002",
     login: "uis",
     effect: "read",
-    params: { course: z5.string().describe("\u8BFE\u7A0B id \u6216\u540D\u79F0\u5173\u952E\u8BCD"), search: z5.string().optional().describe("\u6587\u4EF6\u540D\u5173\u952E\u8BCD") },
+    params: { course: z6.string().describe("\u8BFE\u7A0B id \u6216\u540D\u79F0\u5173\u952E\u8BCD"), search: z6.string().optional().describe("\u6587\u4EF6\u540D\u5173\u952E\u8BCD") },
     examples: ["fdu elearning files --course \u7EBF\u6027\u4EE3\u6570 --search \u7B2C5\u8BB2"],
     async run(ctx, a) {
       const [course] = await resolveCourses(ctx, a.course);
@@ -3848,7 +4237,7 @@ var ELEARNING_OPS = [
     summary: "\u4E0B\u8F7D\u4E00\u4E2A\u8BFE\u7A0B\u6587\u4EF6\u5230\u672C\u673A\uFF08\u9ED8\u8BA4\u5F53\u524D\u76EE\u5F55\uFF1B\u540C\u540D\u6587\u4EF6\u4E0D\u8986\u76D6\uFF0C\u81EA\u52A8\u52A0\u5E8F\u53F7\uFF1B\u5355\u4E2A\u6700\u5927 200 MB\uFF09\u3002",
     login: "uis",
     effect: "local-write",
-    params: { file: z5.string().describe("\u6587\u4EF6 id\uFF08\u6765\u81EA elearning files\uFF09"), out: z5.string().optional().describe("\u4FDD\u5B58\u5230\u54EA\u4E2A\u6587\u4EF6\u5939\uFF0C\u9ED8\u8BA4\u5F53\u524D\u76EE\u5F55") },
+    params: { file: z6.string().describe("\u6587\u4EF6 id\uFF08\u6765\u81EA elearning files\uFF09"), out: z6.string().optional().describe("\u4FDD\u5B58\u5230\u54EA\u4E2A\u6587\u4EF6\u5939\uFF0C\u9ED8\u8BA4\u5F53\u524D\u76EE\u5F55") },
     async run(ctx, a) {
       const f = await elearning(ctx).downloadFile(a.file);
       const dir = outPath(ctx, a.out, ".");
@@ -3861,7 +4250,7 @@ var ELEARNING_OPS = [
 ];
 
 // src/ops/icourse.ts
-import { z as z6 } from "zod";
+import { z as z7 } from "zod";
 
 // src/services/icourse.ts
 var ICOURSE = "https://icourse.fudan.edu.cn";
@@ -4064,7 +4453,7 @@ var ICOURSE_OPS = [
     summary: "\u5728 iCourse\uFF08\u8BFE\u7A0B\u56DE\u653E\uFF09\u91CC\u6309\u8BFE\u7A0B\u540D\u6216\u8001\u5E08\u627E\u8BFE\u7A0B\uFF0C\u8FD4\u56DE\u8BFE\u7A0B\u53F7\u3002\u9ED8\u8BA4\u627E\u6700\u65B0\u5B66\u671F\u3002",
     login: "uis",
     effect: "read",
-    params: { keyword: z6.string().min(1).describe("\u8BFE\u7A0B\u540D\u6216\u8001\u5E08\u540D"), term: z6.string().regex(/^\d+$/).optional().describe("iCourse \u7684\u5B66\u671F\u7F16\u53F7\uFF08\u6765\u81EA icourse terms\uFF09\uFF0C\u9ED8\u8BA4\u6700\u65B0\u5B66\u671F"), limit: int("\u6700\u591A\u51E0\u6761\uFF0C\u9ED8\u8BA4 20", 1, 100) },
+    params: { keyword: z7.string().min(1).describe("\u8BFE\u7A0B\u540D\u6216\u8001\u5E08\u540D"), term: z7.string().regex(/^\d+$/).optional().describe("iCourse \u7684\u5B66\u671F\u7F16\u53F7\uFF08\u6765\u81EA icourse terms\uFF09\uFF0C\u9ED8\u8BA4\u6700\u65B0\u5B66\u671F"), limit: int("\u6700\u591A\u51E0\u6761\uFF0C\u9ED8\u8BA4 20", 1, 100) },
     examples: ["fdu icourse search --keyword \u6570\u636E\u7ED3\u6784"],
     async run(ctx, a) {
       return icourse(ctx).search(a.keyword, { term: a.term, limit: a.limit });
@@ -4085,7 +4474,7 @@ var ICOURSE_OPS = [
     summary: "\u4E00\u95E8\u8BFE\u5728 iCourse \u4E0A\u7684\u5168\u90E8\u8BB2\u6B21\uFF1A\u65E5\u671F\u3001\u8282\u6B21\u3001\u4E3B\u8BB2\u4EBA\u3001\u6709\u6CA1\u6709\u56DE\u653E\uFF0C\u6309\u65E5\u671F\u6392\u5E8F\u3002",
     login: "uis",
     effect: "read",
-    params: { course: z6.string().regex(/^\d+$/).describe("\u8BFE\u7A0B\u53F7\uFF08\u6765\u81EA icourse search\uFF09"), playback: flag("\u53EA\u770B\u6709\u56DE\u653E\u7684") },
+    params: { course: z7.string().regex(/^\d+$/).describe("\u8BFE\u7A0B\u53F7\uFF08\u6765\u81EA icourse search\uFF09"), playback: flag("\u53EA\u770B\u6709\u56DE\u653E\u7684") },
     examples: ["fdu icourse lectures --course 12345 --playback"],
     async run(ctx, a) {
       const r = await icourse(ctx).lectures(a.course);
@@ -4098,11 +4487,11 @@ var ICOURSE_OPS = [
     login: "uis",
     effect: "read",
     params: {
-      course: z6.string().regex(/^\d+$/).describe("\u8BFE\u7A0B\u53F7"),
-      lecture: z6.string().regex(/^\d+$/).describe("\u8BB2\u6B21\u53F7\uFF08\u6765\u81EA icourse lectures \u7684 lectureId\uFF09"),
-      format: z6.enum(["text", "segments"]).optional().describe("text \u6309\u5206\u949F\u5408\u6210\u6BB5\u843D\uFF08\u9ED8\u8BA4\uFF09\uFF1Bsegments \u539F\u59CB\u5206\u6BB5\uFF08\u5F00\u59CB\u3001\u7ED3\u675F\u79D2\u6570\uFF09"),
-      offset: z6.coerce.number().int().min(0).optional().describe("\u4ECE\u7B2C\u51E0\u4E2A\u5B57\u5F00\u59CB\uFF08\u5206\u6BB5\u8BFB\u53D6\u957F\u6587\u5B57\u7A3F\u7528\uFF0C\u9ED8\u8BA4 0\uFF09"),
-      maxChars: z6.coerce.number().int().min(1e3).max(2e5).optional().describe("\u6700\u591A\u8FD4\u56DE\u591A\u5C11\u5B57\uFF0C\u9ED8\u8BA4 30000")
+      course: z7.string().regex(/^\d+$/).describe("\u8BFE\u7A0B\u53F7"),
+      lecture: z7.string().regex(/^\d+$/).describe("\u8BB2\u6B21\u53F7\uFF08\u6765\u81EA icourse lectures \u7684 lectureId\uFF09"),
+      format: z7.enum(["text", "segments"]).optional().describe("text \u6309\u5206\u949F\u5408\u6210\u6BB5\u843D\uFF08\u9ED8\u8BA4\uFF09\uFF1Bsegments \u539F\u59CB\u5206\u6BB5\uFF08\u5F00\u59CB\u3001\u7ED3\u675F\u79D2\u6570\uFF09"),
+      offset: z7.coerce.number().int().min(0).optional().describe("\u4ECE\u7B2C\u51E0\u4E2A\u5B57\u5F00\u59CB\uFF08\u5206\u6BB5\u8BFB\u53D6\u957F\u6587\u5B57\u7A3F\u7528\uFF0C\u9ED8\u8BA4 0\uFF09"),
+      maxChars: z7.coerce.number().int().min(1e3).max(2e5).optional().describe("\u6700\u591A\u8FD4\u56DE\u591A\u5C11\u5B57\uFF0C\u9ED8\u8BA4 30000")
     },
     examples: ["fdu icourse transcript --course 12345 --lecture 67890", "fdu icourse transcript --course 12345 --lecture 67890 --offset 30000"],
     async run(ctx, a) {
@@ -4141,13 +4530,13 @@ var ICOURSE_OPS = [
 ];
 
 // src/ops/jw.ts
-import { z as z7 } from "zod";
+import { z as z8 } from "zod";
 
 // src/services/academic.ts
-import { load as load7 } from "cheerio";
+import { load as load9 } from "cheerio";
 
 // src/services/timetable.ts
-import { load as load6 } from "cheerio";
+import { load as load8 } from "cheerio";
 
 // src/core/types.ts
 function shanghai(y, mo, d, h = 0, mi = 0) {
@@ -4184,7 +4573,7 @@ function parseSemesterPage(html) {
   }
   if (!Array.isArray(rows) || !rows.length) throw new TimetableFormatError();
   const semesters = rows.flatMap((r) => r && /^\d+$/.test(String(r.id)) && typeof r.name === "string" ? [{ id: String(r.id), name: r.name, startDate: typeof r.startDate === "string" ? r.startDate.slice(0, 10) : void 0 }] : []);
-  const $ = load6(html);
+  const $ = load8(html);
   const currentId = $("#allSemesters option[selected]").attr("value") ?? $("#allSemesters option").first().attr("value") ?? semesters[0]?.id;
   return { semesters, currentId };
 }
@@ -4251,7 +4640,7 @@ function parsePostgradTable(body3) {
 }
 var EXAM_DATE = /(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})/;
 function parseExamPage(html) {
-  const $ = load6(html);
+  const $ = load8(html);
   const exams = /* @__PURE__ */ new Map();
   $("tr").each((_i, tr) => {
     const cells = $(tr).find("td").map((_j, td) => $(td).text().replace(/\s+/g, " ").trim()).get().filter(Boolean);
@@ -4275,7 +4664,7 @@ var JW = "https://fdjwgl.fudan.edu.cn/student/for-std";
 var PROGRAM_PAGE = `${JW}/program-completion-preview`;
 var COURSE_SELECT_PAGE = `${JW}/course-select`;
 function extractTables(html) {
-  const $ = load7(html);
+  const $ = load9(html);
   const out = [];
   $("table").each((_i, table) => {
     const cell = (el) => $(el).text().replace(/\s+/g, " ").trim();
@@ -4428,7 +4817,7 @@ async function readSelectedCourses(reader, which = "current") {
   if (reader.render) {
     try {
       const html = await reader.render(COURSE_SELECT_PAGE, (h) => /选课|轮次/.test(h) && !/加载中/.test(h));
-      const text2 = load7(html)("body").text().replace(/\s+/g, " ").trim();
+      const text2 = load9(html)("body").text().replace(/\s+/g, " ").trim();
       const m = text2.match(/.{0,40}(?:轮次|选课时间|开放时间|第[一二三四]轮).{0,200}/);
       rounds = m?.[0];
     } catch {
@@ -4438,7 +4827,7 @@ async function readSelectedCourses(reader, which = "current") {
 }
 
 // src/services/grades.ts
-import { load as load8 } from "cheerio";
+import { load as load10 } from "cheerio";
 var JW2 = "https://fdjwgl.fudan.edu.cn/student/for-std";
 var num3 = (v) => typeof v === "number" ? v : typeof v === "string" && v.trim() && Number.isFinite(Number(v)) ? Number(v) : void 0;
 function parseGradeSheet(body3, semesterNames) {
@@ -4527,7 +4916,7 @@ async function readGrades(reader) {
 }
 async function readGpaRank(reader, studentId, studentNumber) {
   const index = await reader.getText(`${JW2}/grade/my-gpa/search-index/${studentId}`);
-  const $ = load8(index.text);
+  const $ = load10(index.text);
   const grade = $('input[name="grade"]').attr("value");
   const dept2 = $('input[name="departmentAssoc"]').attr("value");
   if (!grade || !dept2) return void 0;
@@ -4536,7 +4925,7 @@ async function readGpaRank(reader, studentId, studentNumber) {
 }
 
 // src/services/jw.ts
-import { load as load9 } from "cheerio";
+import { load as load11 } from "cheerio";
 async function readSemesters(reader) {
   for (let attempt = 0; ; attempt++) {
     const page = await reader.getText(UNDERGRAD_TABLE_URL);
@@ -4635,7 +5024,7 @@ async function readLessons(reader, opts) {
   return { semester: semester.name, keyword: opts.keyword, ...parseLessons(res.text) };
 }
 function htmlToText(html) {
-  const $ = load9(html);
+  const $ = load11(html);
   $("script, style, noscript, head, nav, header, footer").remove();
   $("tr").each((_, tr) => {
     const cells = $(tr).children("td, th").map((_i, c) => $(c).text().replace(/\s+/g, " ").trim()).get();
@@ -4771,7 +5160,7 @@ var JW_OPS = [
     login: "none",
     effect: "read",
     cache: false,
-    params: { date: z7.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("\u65E5\u671F YYYY-MM-DD\uFF0C\u9ED8\u8BA4\u4ECA\u5929") },
+    params: { date: z8.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("\u65E5\u671F YYYY-MM-DD\uFF0C\u9ED8\u8BA4\u4ECA\u5929") },
     async run(ctx, a) {
       const day = a.date ?? shanghaiDay(ctx.now());
       let info = weekInfo(day);
@@ -4790,7 +5179,7 @@ var JW_OPS = [
     summary: "\u8BFE\u8868\uFF1A\u6BCF\u95E8\u8BFE\u7684\u4E0A\u8BFE\u65F6\u95F4\uFF08\u661F\u671F\u3001\u8282\u6B21\u3001\u8D77\u6B62\u65F6\u95F4\uFF09\u3001\u5730\u70B9\u3001\u6559\u5B66\u5468\u3001\u6559\u5E08\u3002",
     login: "uis",
     effect: "read",
-    params: { semester: z7.string().optional().describe("\u5B66\u671F id \u6216\u540D\u79F0\u5173\u952E\u8BCD\uFF0C\u9ED8\u8BA4\u5F53\u524D\u5B66\u671F"), postgraduate: flag("\u7814\u7A76\u751F\u8BFE\u8868\uFF08\u8BFB\u7814\u7A76\u751F\u9009\u8BFE\u7CFB\u7EDF\uFF09") },
+    params: { semester: z8.string().optional().describe("\u5B66\u671F id \u6216\u540D\u79F0\u5173\u952E\u8BCD\uFF0C\u9ED8\u8BA4\u5F53\u524D\u5B66\u671F"), postgraduate: flag("\u7814\u7A76\u751F\u8BFE\u8868\uFF08\u8BFB\u7814\u7A76\u751F\u9009\u8BFE\u7CFB\u7EDF\uFF09") },
     examples: ["fdu jw timetable", "fdu jw timetable --semester 2026-2027\u5B66\u5E741\u5B66\u671F"],
     async run(ctx, a) {
       return readTimetable(ctx.session.reader("jwfw"), { semester: a.semester, postgraduate: a.postgraduate });
@@ -4812,7 +5201,7 @@ var JW_OPS = [
     login: "uis",
     effect: "read",
     sensitive: true,
-    params: { semester: z7.string().optional().describe("\u53EA\u770B\u67D0\u4E2A\u5B66\u671F\uFF08id \u6216\u540D\u79F0\u5173\u952E\u8BCD\uFF09") },
+    params: { semester: z8.string().optional().describe("\u53EA\u770B\u67D0\u4E2A\u5B66\u671F\uFF08id \u6216\u540D\u79F0\u5173\u952E\u8BCD\uFF09") },
     async run(ctx, a) {
       const { studentId: _id, ...r } = await readGrades(ctx.session.reader("jwfw"));
       if (!a.semester) return r;
@@ -4826,7 +5215,7 @@ var JW_OPS = [
     login: "uis",
     effect: "read",
     sensitive: true,
-    params: { studentNumber: z7.string().regex(/^\d{8,14}$/).optional().describe("\u5B66\u53F7\uFF0C\u7528\u6765\u5728\u6392\u540D\u8868\u91CC\u627E\u5230\u4F60\uFF1B\u4E0D\u4F20\u65F6\u5C1D\u8BD5\u4ECE eLearning \u8BFB\u53D6") },
+    params: { studentNumber: z8.string().regex(/^\d{8,14}$/).optional().describe("\u5B66\u53F7\uFF0C\u7528\u6765\u5728\u6392\u540D\u8868\u91CC\u627E\u5230\u4F60\uFF1B\u4E0D\u4F20\u65F6\u5C1D\u8BD5\u4ECE eLearning \u8BFB\u53D6") },
     async run(ctx, a) {
       const reader = ctx.session.reader("jwfw");
       const { studentId } = await readStudentId(reader);
@@ -4863,8 +5252,8 @@ var JW_OPS = [
     login: "uis",
     effect: "read",
     params: {
-      keyword: z7.string().min(1).describe("\u8BFE\u7A0B\u540D\uFF08\u5305\u542B\u5373\u53EF\uFF09\uFF0C\u5982\u300C\u6570\u636E\u7ED3\u6784\u300D"),
-      semester: z7.string().optional().describe("\u5B66\u671F id \u6216\u540D\u79F0\u5173\u952E\u8BCD\uFF0C\u9ED8\u8BA4\u5F53\u524D\u5B66\u671F"),
+      keyword: z8.string().min(1).describe("\u8BFE\u7A0B\u540D\uFF08\u5305\u542B\u5373\u53EF\uFF09\uFF0C\u5982\u300C\u6570\u636E\u7ED3\u6784\u300D"),
+      semester: z8.string().optional().describe("\u5B66\u671F id \u6216\u540D\u79F0\u5173\u952E\u8BCD\uFF0C\u9ED8\u8BA4\u5F53\u524D\u5B66\u671F"),
       page: int("\u7B2C\u51E0\u9875\uFF0C\u9ED8\u8BA4 1", 1, 500),
       size: int("\u6BCF\u9875\u51E0\u6761\uFF0C\u9ED8\u8BA4 20", 1, 100),
       syllabus: flag("\u540C\u65F6\u8BFB\u6BCF\u4E2A\u6559\u5B66\u73ED\u7684\u6559\u5B66\u5927\u7EB2\uFF08\u6700\u591A\u524D 5 \u4E2A\uFF0C\u8F83\u6162\uFF09")
@@ -4883,7 +5272,7 @@ var JW_OPS = [
     summary: "\u67D0\u4E2A\u6559\u5B66\u73ED\u7684\u6559\u5B66\u5927\u7EB2\uFF1A\u8BFE\u7A0B\u4FE1\u606F\u3001\u7B80\u4ECB\u3001\u6559\u5B66\u76EE\u6807\u3001\u6BCF\u5468\u5185\u5BB9\u5B89\u6392\u3001\u8003\u6838\u65B9\u5F0F\u548C\u6743\u91CD\u3001\u6559\u6750\u3001\u6559\u5B66\u56E2\u961F\u3002\u6559\u5B66\u73ED id \u6765\u81EA fdu jw lessons\u3002",
     login: "uis",
     effect: "read",
-    params: { lesson: z7.string().regex(/^\d+$/).describe("\u6559\u5B66\u73ED id\uFF08fdu jw lessons \u7ED3\u679C\u91CC\u7684 id\uFF09"), maxChars: int("\u6700\u591A\u8FD4\u56DE\u591A\u5C11\u5B57\uFF0C\u9ED8\u8BA4 30000", 1e3, 2e5) },
+    params: { lesson: z8.string().regex(/^\d+$/).describe("\u6559\u5B66\u73ED id\uFF08fdu jw lessons \u7ED3\u679C\u91CC\u7684 id\uFF09"), maxChars: int("\u6700\u591A\u8FD4\u56DE\u591A\u5C11\u5B57\uFF0C\u9ED8\u8BA4 30000", 1e3, 2e5) },
     examples: ["fdu jw syllabus --lesson 1037803"],
     async run(ctx, a) {
       return readSyllabus(ctx.session.reader("jwfw"), a.lesson, a.maxChars);
@@ -4894,7 +5283,7 @@ var JW_OPS = [
     summary: "\u9009\u8BFE\u7ED3\u679C\uFF1A\u67D0\u5B66\u671F\u5DF2\u9009\u4E0A\u7684\u8BFE\u3001\u5B66\u5206\u548C\u4E0A\u8BFE\u65F6\u95F4\u3002",
     login: "uis",
     effect: "read",
-    params: { which: z7.string().optional().describe("current \u5F53\u524D\u5B66\u671F\uFF08\u9ED8\u8BA4\uFF09\u3001next \u4E0B\u5B66\u671F\uFF0C\u6216\u5B66\u671F\u540D\u5173\u952E\u8BCD") },
+    params: { which: z8.string().optional().describe("current \u5F53\u524D\u5B66\u671F\uFF08\u9ED8\u8BA4\uFF09\u3001next \u4E0B\u5B66\u671F\uFF0C\u6216\u5B66\u671F\u540D\u5173\u952E\u8BCD") },
     async run(ctx, a) {
       return readSelectedCourses(ctx.session.reader("jwfw"), a.which ?? "current");
     }
@@ -4904,7 +5293,7 @@ var JW_OPS = [
 // src/ops/overview.ts
 import { mkdirSync as mkdirSync4, writeFileSync as writeFileSync4 } from "node:fs";
 import { basename as basename2, dirname as dirname3 } from "node:path";
-import { z as z8 } from "zod";
+import { z as z9 } from "zod";
 
 // src/services/ics.ts
 import { createHash as createHash2 } from "node:crypto";
@@ -5054,7 +5443,7 @@ var OVERVIEW_OPS = [
     summary: "\u4ECA\u5929\u7684\u6982\u51B5\uFF1A\u4ECA\u5929\u7684\u8BFE\uFF08\u6309\u6559\u5B66\u5468\u548C\u653E\u5047\u5B89\u6392\u7B5B\u597D\uFF09\u30013 \u5929\u5185\u8981\u4EA4\u8FD8\u6CA1\u4EA4\u7684\u4F5C\u4E1A\u30017 \u5929\u5185\u7684\u8003\u8BD5\u3001\u8FC7\u4E86\u622A\u6B62\u8FD8\u6CA1\u4EA4\u7684\u4F5C\u4E1A\u3002\u67D0\u4E00\u7C7B\u8BFB\u4E0D\u5230\u65F6\u5176\u4ED6\u7167\u5E38\u8FD4\u56DE\uFF0C\u8BFB\u4E0D\u5230\u7684\u5199\u5728 errors \u91CC\u3002",
     login: "uis",
     effect: "read",
-    params: { date: z8.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("\u65E5\u671F YYYY-MM-DD\uFF0C\u9ED8\u8BA4\u4ECA\u5929") },
+    params: { date: z9.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("\u65E5\u671F YYYY-MM-DD\uFF0C\u9ED8\u8BA4\u4ECA\u5929") },
     examples: ["fdu today", "fdu today --date 2026-11-09"],
     async run(ctx, a) {
       const r = todayRange(ctx.now(), a.date);
@@ -5066,7 +5455,7 @@ var OVERVIEW_OPS = [
     summary: "\u8FD9\u4E00\u5468\uFF08\u6309\u6821\u5386\u4ECE\u5468\u65E5\u5230\u5468\u516D\uFF09\u6BCF\u5929\u7684\u8BFE\u3001\u672C\u5468\u8981\u4EA4\u7684\u4F5C\u4E1A\u3001\u672C\u5468\u7684\u8003\u8BD5\uFF0C\u4EE5\u53CA\u7B2C\u51E0\u6559\u5B66\u5468\u3002",
     login: "uis",
     effect: "read",
-    params: { date: z8.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("\u8FD9\u4E00\u5468\u91CC\u7684\u4EFB\u610F\u4E00\u5929\uFF0C\u9ED8\u8BA4\u4ECA\u5929") },
+    params: { date: z9.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("\u8FD9\u4E00\u5468\u91CC\u7684\u4EFB\u610F\u4E00\u5929\uFF0C\u9ED8\u8BA4\u4ECA\u5929") },
     examples: ["fdu week", "fdu week --date 2026-11-16"],
     async run(ctx, a) {
       const r = weekRange(ctx.now(), a.date);
@@ -5081,8 +5470,8 @@ var OVERVIEW_OPS = [
     cache: false,
     mcpOmit: ["overwrite"],
     params: {
-      out: z8.string().optional().describe("\u4FDD\u5B58\u5230\u54EA\u91CC\uFF0C\u9ED8\u8BA4\u5F53\u524D\u76EE\u5F55\u7684 fudan.ics"),
-      include: z8.string().regex(/^(timetable|exams|assignments)(,(timetable|exams|assignments))*$/).optional().describe("\u5BFC\u51FA\u54EA\u4E9B\uFF0C\u9017\u53F7\u5206\u9694\uFF1Atimetable,exams,assignments\uFF08\u9ED8\u8BA4\u5168\u90E8\uFF09"),
+      out: z9.string().optional().describe("\u4FDD\u5B58\u5230\u54EA\u91CC\uFF0C\u9ED8\u8BA4\u5F53\u524D\u76EE\u5F55\u7684 fudan.ics"),
+      include: z9.string().regex(/^(timetable|exams|assignments)(,(timetable|exams|assignments))*$/).optional().describe("\u5BFC\u51FA\u54EA\u4E9B\uFF0C\u9017\u53F7\u5206\u9694\uFF1Atimetable,exams,assignments\uFF08\u9ED8\u8BA4\u5168\u90E8\uFF09"),
       overwrite: flag("\u6587\u4EF6\u5DF2\u5B58\u5728\u65F6\u8986\u76D6\uFF08\u9ED8\u8BA4\u53E6\u5B58\u4E3A\u65B0\u6587\u4EF6\u540D\uFF09"),
       alarms: flag("\u8003\u8BD5\u548C\u4F5C\u4E1A\u622A\u6B62\u524D\u4E00\u5929\u63D0\u9192\uFF08\u9ED8\u8BA4\u5F00\uFF09")
     },
@@ -5147,6 +5536,7 @@ var OPS = [
   ...JW_OPS,
   ...ICOURSE_OPS,
   ...CAMPUS_OPS,
+  ...EHALL_OPS,
   ...COMMUNITY_OPS
 ];
 function findOp(name) {
@@ -5155,7 +5545,7 @@ function findOp(name) {
 var autoLogin = createAutoLogin(findOp);
 
 // src/run.ts
-import { z as z9 } from "zod";
+import { z as z10 } from "zod";
 var cacheable = (op2) => op2.effect === "read" && op2.cache !== false;
 var cacheTtl = (op2) => op2.cacheTtl ?? (op2.sensitive ? 24 * 36e5 : 7 * 24 * 36e5);
 var camel = (s) => s.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
@@ -5163,7 +5553,7 @@ var kebab = (s) => s.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
 async function runOp(op2, ctx, input, opts = {}) {
   let args;
   try {
-    const parsed = z9.object(op2.params).strict().safeParse(input);
+    const parsed = z10.object(op2.params).strict().safeParse(input);
     if (!parsed.success) {
       const issues = parsed.error.issues.map((i) => i.code === "unrecognized_keys" ? `\u4E0D\u8BA4\u8BC6\u7684\u53C2\u6570\uFF1A${i.keys.map((k) => `--${kebab(k)}`).join("\u3001")}` : `--${kebab(String(i.path[0] ?? ""))}\uFF1A${i.message}`);
       throw new FduError("BAD_ARGS", issues.join("\uFF1B"), `\u7528 \`fdu describe ${op2.name}\` \u67E5\u770B\u53C2\u6570\u3002`);
@@ -5210,8 +5600,8 @@ function exitCode(r) {
   return 1;
 }
 function describeOp(op2) {
-  const shape = z9.object(op2.params);
-  const json = z9.toJSONSchema(shape, { io: "input", unrepresentable: "any" });
+  const shape = z10.object(op2.params);
+  const json = z10.toJSONSchema(shape, { io: "input", unrepresentable: "any" });
   const params = Object.entries(json.properties ?? {}).map(([name, p]) => ({
     flag: `--${kebab(name)}`,
     name,
@@ -5242,7 +5632,7 @@ var LOGIN_NOTE = {
   none: ""
 };
 function mcpShape(op2) {
-  return Object.fromEntries(Object.entries(op2.params).filter(([k]) => !op2.mcpOmit?.includes(k)).map(([k, v]) => [k, FLAGS.has(v) ? z10.boolean().optional().describe(v.description ?? "") : v]));
+  return Object.fromEntries(Object.entries(op2.params).filter(([k]) => !op2.mcpOmit?.includes(k)).map(([k, v]) => [k, FLAGS.has(v) ? z11.boolean().optional().describe(v.description ?? "") : v]));
 }
 var MCP_LOGIN_WAIT_MS = (Number(process.env.FDU_MCP_LOGIN_WAIT) || 50) * 1e3;
 function toolDescription(op2) {
@@ -5320,6 +5710,7 @@ var GROUPS = [
   { id: "canteen", name: "\u98DF\u5802", desc: "\u5404\u98DF\u5802\u73B0\u5728\u7684\u5C31\u9910\u4EBA\u6570" },
   { id: "bus", name: "\u6821\u8F66", desc: "\u6821\u533A\u95F4\u6821\u8F66\u65F6\u523B\u8868" },
   { id: "dorm", name: "\u5BBF\u820D", desc: "\u5269\u4F59\u7535\u91CF" },
+  { id: "ehall", name: "\u7F51\u4E0A\u529E\u4E8B\u4E0E\u6821\u5185\u9875\u9762", desc: "\u641C\u7D22 ehall \u670D\u52A1\u5927\u5385\u5E94\u7528\uFF0C\u53EA\u8BFB\u6253\u5F00\u4EFB\u610F\u590D\u65E6\u6821\u5185\u9875\u9762" },
   { id: "hole", name: "\u6811\u6D1E", desc: "\u641C\u7D22\u548C\u9605\u8BFB\u6811\u6D1E\u5E16\u5B50\uFF08\u9700\u8981\u6811\u6D1E\u8D26\u53F7\uFF09" },
   { id: "danke", name: "\u86CB\u58F3\u8BFE\u8BC4", desc: "\u8BFE\u7A0B\u8BC4\u4EF7\uFF08\u9700\u8981\u6811\u6D1E\u8D26\u53F7\uFF09" },
   { id: "mail", name: "\u5B66\u751F\u90AE\u7BB1", desc: "\u6536\u4EF6\u7BB1\uFF08IMAP \u53EA\u8BFB\uFF0C\u9700\u8981\u5BA2\u6237\u7AEF\u4E13\u7528\u5BC6\u7801\uFF09" },

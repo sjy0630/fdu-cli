@@ -8,6 +8,8 @@ export type StorageState = Awaited<ReturnType<APIRequestContext['storageState']>
 export interface RawResponse { status: number; url: string; contentType: string; text: string }
 /** retries：GET / HEAD 遇到网络错误或 429 / 5xx 时重试几次（默认 2；POST 等不重试） */
 export interface FetchInit { method?: string; headers?: Record<string, string>; body?: string; timeoutMs?: number; retries?: number }
+/** 无界面打开页面后的只读快照（正文 HTML + 页面自己拉到的只读 GET JSON 响应） */
+export interface PageSnapshot { url: string; title: string; html: string; apiResponses: { url: string; data: unknown }[] }
 
 const STATE = 'state.json';
 const LOGIN_LOG = 'login.json';
@@ -306,6 +308,79 @@ export class Session {
     const html = await this.withPage(url, (page, h) => (ok = ready(h, page.url())), { headless: true, timeoutMs, platform });
     if (!ok && !html) throw new FduError('UPSTREAM', '页面没有加载出来，请稍后再试。');
     return html;
+  }
+
+  /**
+   * 在无界面浏览器里只读打开页面：自动走完统一身份认证跳转，等前端脚本和异步数据加载一小会儿，
+   * 返回最终地址、标题、整页 HTML（含同源 iframe）以及页面加载期间发出的只读 GET JSON 响应。
+   * 停在统一身份认证登录页超过 stuckOnUisMs 时抛出 NeedLoginError。
+   */
+  async inspectPage(url: string, opts: { waitMs?: number; timeoutMs?: number; stuckOnUisMs?: number; platform?: FudanPlatform; maxApi?: number } = {}): Promise<PageSnapshot> {
+    if (!this.hasState() && !this.fromBrowser) throw new NeedLoginError(opts.platform ?? 'jwfw', undefined, { url });
+    const started = Date.now();
+    await this.dropBrowserPage();
+    const browser = this.browser ??= await this.launch(true);
+    const context = await browser.newContext({ storageState: await this.state(), proxy: proxyFromEnv(), userAgent: UA, viewport: { width: 1280, height: 900 } });
+    const apiResponses: { url: string; data: unknown }[] = [];
+    const maxApi = opts.maxApi ?? 15;
+    const pending: Promise<void>[] = [];
+    context.on('response', (res) => {
+      if (apiResponses.length >= maxApi) return;
+      const req = res.request();
+      if (req.method() !== 'GET' || !['xhr', 'fetch'].includes(req.resourceType())) return;
+      if (res.status() !== 200 || !/json/i.test(res.headers()['content-type'] ?? '')) return;
+      pending.push(res.text().then((text) => {
+        if (text.length > 200_000 || apiResponses.length >= maxApi) return;
+        try {
+          const u = new URL(res.url());
+          apiResponses.push({ url: `${u.origin}${u.pathname}`, data: JSON.parse(text) });
+        } catch { /* 不是有效 JSON */ }
+      }).catch(() => undefined));
+    });
+    try {
+      const page = await context.newPage();
+      context.on('page', (p) => { if (p !== page) void p.close(); });
+      const timeoutMs = opts.timeoutMs ?? 25_000;
+      const settleMs = opts.waitMs ?? 3_000;
+      void page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => undefined);
+      const deadline = Date.now() + timeoutMs;
+      let onUisSince = 0;
+      let settledSince = 0;
+      while (Date.now() < deadline) {
+        await sleep(400);
+        if (page.isClosed()) break;
+        const cur = page.url();
+        if (!cur || cur === 'about:blank') continue;
+        if (isUisLoginUrl(cur)) {
+          settledSince = 0;
+          onUisSince ||= Date.now();
+          if (Date.now() - onUisSince > (opts.stuckOnUisMs ?? 6000)) throw new NeedLoginError(opts.platform ?? 'jwfw', undefined, { url });
+          continue;
+        }
+        onUisSince = 0;
+        settledSince ||= Date.now();
+        if (Date.now() - settledSince >= settleMs) break;
+      }
+      await Promise.all(pending);
+      const finalUrl = page.url() || url;
+      if (isUisLoginUrl(finalUrl)) throw new NeedLoginError(opts.platform ?? 'jwfw', undefined, { url });
+      const title = await page.title().catch(() => '');
+      const html = await page.evaluate(`(() => {
+        const parts = [document.documentElement.outerHTML];
+        for (const f of document.querySelectorAll('iframe')) { try { if (f.contentDocument) parts.push(f.contentDocument.documentElement.outerHTML); } catch {} }
+        return parts.join('\\n');
+      })()`).then((v) => String(v ?? '')).catch(() => '');
+      const state = await context.storageState();
+      const old = this.ctx;
+      this.ctx = await request.newContext({ storageState: state, userAgent: UA, timeout: 20_000, proxy: proxyFromEnv() });
+      if (old) setTimeout(() => { void old.dispose().catch(() => undefined); }, 30_000).unref();
+      this.dirty = true;
+      this.fromBrowser = true;
+      debugTime('只读打开页面', url, started);
+      return { url: finalUrl, title, html, apiResponses };
+    } finally {
+      await context.close().catch(() => undefined);
+    }
   }
 
   /** 校内系统的读取接口（给各服务模块用） */

@@ -1,6 +1,7 @@
 import { AUTH_OPS } from './auth';
 import { CAMPUS_OPS } from './campus';
 import { COMMUNITY_OPS } from './community';
+import { EHALL_OPS } from './ehall';
 import { ELEARNING_OPS } from './elearning';
 import { ICOURSE_OPS } from './icourse';
 import { JW_OPS } from './jw';
@@ -20,6 +21,7 @@ export const OPS: Op[] = [
   ...JW_OPS,
   ...ICOURSE_OPS,
   ...CAMPUS_OPS,
+  ...EHALL_OPS,
   ...COMMUNITY_OPS,
 ];
 

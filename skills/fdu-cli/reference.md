@@ -617,6 +617,45 @@ fdu bus schedule --holiday
 
 登录：复旦账号 · 只读 · MCP：`dorm_electricity`
 
+## 网上办事与校内页面
+
+搜索 ehall 服务大厅应用，只读打开任意复旦校内页面
+
+### `fdu ehall apps`
+
+搜索复旦网上办事服务大厅（ehall）的服务和应用入口（名称、分类、部门、链接）；复用复旦账号登录，只读。找到入口后可用 `fdu ehall read --url <链接>` 查看内容。
+
+登录：复旦账号 · 只读 · MCP：`ehall_apps`
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `--keyword` | string |  | 关键词（多个词用空格分开），如「奖学金」「体测」「住宿」 |
+| `--category` | string |  | 只看某个分类 |
+| `--limit` | integer |  | 最多返回几条，默认 30 |
+
+```bash
+fdu ehall apps --keyword 体测
+fdu ehall apps --keyword 奖学金 --limit 10
+```
+
+### `fdu ehall read`
+
+通用只读页面读取：用复旦账号会话在无界面浏览器里打开任意复旦校内页面（*.fudan.edu.cn，或加 --webvpn 访问校园内网），提取标题、正文、表格、站内链接以及页面加载到的只读 GET JSON 数据。只看，不点击、不提交。
+
+登录：复旦账号 · 只读 · **隐私数据** · MCP：`ehall_read`
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `--url` | string | 是 | 要读取的复旦校内页面地址（如 ehall.apps 返回的链接） |
+| `--webvpn` | boolean |  | 经 WebVPN 访问（校外访问纯内网或 10.x.x.x 地址时使用） |
+| `--wait` | integer |  | 等页面异步数据加载几秒，默认 3 |
+| `--max-chars` | integer |  | 正文最多返回多少字，默认 20000 |
+
+```bash
+fdu ehall read --url https://ehall.fudan.edu.cn/...
+fdu ehall read --url http://10.64.130.6/day.asp?b=H2 --webvpn
+```
+
 ## 树洞
 
 搜索和阅读树洞帖子（需要树洞账号）
