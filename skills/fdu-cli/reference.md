@@ -48,7 +48,7 @@ fdu week --date 2026-11-16
 
 ### `fdu auth login`
 
-登录复旦统一身份认证：打开浏览器，你自己输入账号密码、完成二次验证；之后 eLearning、教务、校园卡等共用这个登录。MCP 里最多等 50 秒：用户还没完成时返回 pending，窗口保持打开，完成后用 auth_status 确认。
+登录复旦统一身份认证：打开浏览器，你自己输入账号密码、完成二次验证；之后 eLearning、教务、校园卡等共用这个登录。也支持 --cdp 直接从已登录复旦的本机 Chrome 同步 Cookie。MCP 里最多等 50 秒：用户还没完成时返回 pending，窗口保持打开，完成后用 auth_status 确认。
 
 登录：不用 · 登录 / 退出 · MCP：`auth_login`
 
@@ -57,10 +57,12 @@ fdu week --date 2026-11-16
 | `--webvpn` | boolean |  | 顺便建立 WebVPN 会话（校外访问树洞需要） |
 | `--force` | boolean |  | 丢弃已有登录状态，重新登录 |
 | `--url` | string |  | 打开这个页面完成登录或二次验证（如某些页面要求微信扫码），回到这个页面后窗口自动关闭 |
+| `--cdp` | string |  | 连接已打开的本机 Chrome 调试端口（如 http://127.0.0.1:9222）直接同步其中的复旦登录状态，免去重新登录 |
 
 ```bash
 fdu login
 fdu login --webvpn
+fdu login --cdp http://127.0.0.1:9222
 fdu login --url https://my.fudan.edu.cn/simple_list/stqk
 ```
 
@@ -69,6 +71,16 @@ fdu login --url https://my.fudan.edu.cn/simple_list/stqk
 各系统的登录状态（复旦账号、WebVPN、图书馆借阅、树洞、学生邮箱）。
 
 登录：不用 · 只读 · MCP：`auth_status`
+
+### `fdu auth keepalive`
+
+轻量刷新复旦统一身份认证、eLearning 与教务会话并将续期后的 Cookie 写回 state.json（不开浏览器）。配合每天定时运行可长期保活，大幅减少重新登录次数。
+
+登录：复旦账号 · 只读 · MCP：`auth_keepalive`
+
+```bash
+fdu auth keepalive
+```
 
 ### `fdu auth export`
 
@@ -682,7 +694,7 @@ fdu ehall tasks
 
 ### `fdu ehall read`
 
-通用只读页面读取：用复旦账号会话在无界面浏览器里打开任意复旦校内页面（*.fudan.edu.cn，或加 --webvpn 访问校园内网），可选用 --click 切换 Tab / 翻页，提取标题、正文、表格、可交互控件（controls）、站内链接以及脱敏后的 JSON 数据。只读，禁止点击提交/删除/支付类按钮。
+通用只读页面读取：用复旦账号会话在无界面浏览器里打开任意复旦校内页面（*.fudan.edu.cn，直连不通时自动切 WebVPN），可选用 --click 切换 Tab / 翻页，提取标题、正文、表格、可交互控件（controls）、站内链接以及脱敏后的 JSON 数据。只读，禁止点击提交/删除/支付类按钮。
 
 登录：复旦账号 · 只读 · **隐私数据** · MCP：`ehall_read`
 
@@ -690,7 +702,7 @@ fdu ehall tasks
 |---|---|---|---|
 | `--url` | string | 是 | 要读取的复旦校内页面地址（如 ehall.apps 返回的链接） |
 | `--click` | string |  | 打开后依次点击的只读 Tab 或导航文字（多个用逗号分开），如「我的申请」；禁止点提交/确认/删除/支付类按钮 |
-| `--webvpn` | boolean |  | 经 WebVPN 访问（校外访问纯内网或 10.x.x.x 地址时使用） |
+| `--webvpn` | boolean |  | 强制经 WebVPN 访问（访问 10.x.x.x 校园内网地址时使用） |
 | `--wait` | integer |  | 等页面异步数据加载几秒，默认 3 |
 | `--max-chars` | integer |  | 正文最多返回多少字，默认 20000 |
 
@@ -712,7 +724,7 @@ fdu ehall read --url http://10.64.130.6/day.asp?b=H2 --webvpn
 | `--out` | string |  | download 步骤默认保存到哪个目录（默认当前目录，不覆盖已有文件） |
 | `--handoff` | boolean |  | 打开可见浏览器执行上述步骤后停住，留给你核对并手动点最终提交（关掉窗口后结束） |
 | `--confirm` | boolean |  | 命令行里确认执行写入交互（不加 --handoff 时需要；MCP 调用前由 AI 先征得用户许可） |
-| `--webvpn` | boolean |  | 经 WebVPN 访问（校外访问纯内网或 10.x.x.x 地址时使用） |
+| `--webvpn` | boolean |  | 强制经 WebVPN 访问（访问 10.x.x.x 校园内网地址时使用） |
 | `--wait` | integer |  | 执行完步骤后等页面更新几秒，默认 2 |
 | `--max-chars` | integer |  | 正文最多返回多少字，默认 20000 |
 

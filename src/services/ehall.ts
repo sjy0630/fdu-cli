@@ -31,6 +31,8 @@ export interface EhallApp {
   description?: string;
   /** 1 表示仅限校内网访问，校外用 ehall read 时需要加 --webvpn */
   inschoolOnly?: boolean;
+  /** 没有 PC 网页入口，仅支持微信 / 小程序 */
+  wechatOnly?: boolean;
 }
 
 const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
@@ -74,6 +76,8 @@ export function normalizeEhallApp(raw: unknown): EhallApp | null {
   const department = str(o.service_depart_name) ?? str(o.depart_name) ?? str(o.department_name);
   const description = plainText(o.intro) ?? plainText(o.dsc) ?? plainText(o.description);
   const inschoolOnly = Number(o.restrict_inschool) === 1 ? true : undefined;
+  const extra = (o.extra_url && typeof o.extra_url === 'object' ? o.extra_url : {}) as Record<string, unknown>;
+  const wechatOnly = !url && (!!str(extra.wechat_url) || !!str(extra.xcx_appid) || !!str(extra.wechat_xcx_appid)) ? true : undefined;
   return {
     ...(id ? { id } : {}),
     name,
@@ -82,6 +86,7 @@ export function normalizeEhallApp(raw: unknown): EhallApp | null {
     ...(url ? { url } : {}),
     ...(description ? { description } : {}),
     ...(inschoolOnly ? { inschoolOnly } : {}),
+    ...(wechatOnly ? { wechatOnly } : {}),
   };
 }
 

@@ -2,10 +2,32 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { z } from 'zod';
 import { ensureWebvpn } from '../core/auth';
 import { FduError } from '../core/errors';
-import type { PageAction } from '../core/session';
+import { transientError, type PageAction, type PageSnapshot } from '../core/session';
 import { EHALL_HOME, readEhallDetail, readEhallTasks, searchEhallApps } from '../services/ehall';
 import { DANGEROUS_CLICK, extractPage, isAllowedCampusUrl, resolveCampusUrl } from '../services/page-read';
-import { flag, int, op, outPath, safeTarget, type Op } from './shared';
+import { toWebvpnUrl } from '../services/webvpn';
+import { flag, int, op, outPath, safeTarget, type Ctx, type Op } from './shared';
+
+/** 先按指定方式打开；未显式走 WebVPN 但遇到内网超时/连不上时，自动改走 WebVPN 重试一次 */
+async function openWithAutoWebvpn(
+  ctx: Ctx,
+  targetUrl: string,
+  viaWebvpn: boolean,
+  inspectOpts: Parameters<Ctx['session']['inspectPage']>[1],
+): Promise<PageSnapshot> {
+  if (viaWebvpn) {
+    await ensureWebvpn(ctx.session);
+    return ctx.session.inspectPage(targetUrl, inspectOpts);
+  }
+  try {
+    return await ctx.session.inspectPage(targetUrl, inspectOpts);
+  } catch (e) {
+    if (!transientError(e)) throw e;
+    ctx.log('直连超时或连不上（可能是仅限校内网的服务），自动改走 WebVPN 重试……');
+    await ensureWebvpn(ctx.session);
+    return ctx.session.inspectPage(toWebvpnUrl(targetUrl), inspectOpts);
+  }
+}
 
 const StepSchema: z.ZodType<PageAction> = z.discriminatedUnion('action', [
   z.object({ action: z.literal('click'), text: z.string().min(1).max(80) }),
@@ -63,12 +85,12 @@ export const EHALL_OPS: Op[] = [
   }),
   op({
     name: 'ehall.read',
-    summary: '通用只读页面读取：用复旦账号会话在无界面浏览器里打开任意复旦校内页面（*.fudan.edu.cn，或加 --webvpn 访问校园内网），可选用 --click 切换 Tab / 翻页，提取标题、正文、表格、可交互控件（controls）、站内链接以及脱敏后的 JSON 数据。只读，禁止点击提交/删除/支付类按钮。',
+    summary: '通用只读页面读取：用复旦账号会话在无界面浏览器里打开任意复旦校内页面（*.fudan.edu.cn，直连不通时自动切 WebVPN），可选用 --click 切换 Tab / 翻页，提取标题、正文、表格、可交互控件（controls）、站内链接以及脱敏后的 JSON 数据。只读，禁止点击提交/删除/支付类按钮。',
     login: 'uis', effect: 'read', sensitive: true,
     params: {
       url: z.string().url().describe('要读取的复旦校内页面地址（如 ehall.apps 返回的链接）'),
       click: z.string().optional().describe('打开后依次点击的只读 Tab 或导航文字（多个用逗号分开），如「我的申请」；禁止点提交/确认/删除/支付类按钮'),
-      webvpn: flag('经 WebVPN 访问（校外访问纯内网或 10.x.x.x 地址时使用）'),
+      webvpn: flag('强制经 WebVPN 访问（访问 10.x.x.x 校园内网地址时使用）'),
       wait: int('等页面异步数据加载几秒，默认 3', 1, 15),
       maxChars: int('正文最多返回多少字，默认 20000', 1000, 100_000),
     },
@@ -80,8 +102,7 @@ export const EHALL_OPS: Op[] = [
       if (dangerous) {
         throw new FduError('BAD_ARGS', `ehall.read 只允许只读导航，不允许点击「${dangerous}」。`, '需要执行填写或提交等写入操作时，先向用户确认，再使用 `fdu ehall act`。');
       }
-      if (viaWebvpn) await ensureWebvpn(ctx.session);
-      const snap = await ctx.session.inspectPage(targetUrl, {
+      const snap = await openWithAutoWebvpn(ctx, targetUrl, viaWebvpn, {
         waitMs: (a.wait ?? 3) * 1000,
         timeoutMs: 30_000,
         platform: 'jwfw',
@@ -104,7 +125,7 @@ export const EHALL_OPS: Op[] = [
       out: z.string().optional().describe('download 步骤默认保存到哪个目录（默认当前目录，不覆盖已有文件）'),
       handoff: flag('打开可见浏览器执行上述步骤后停住，留给你核对并手动点最终提交（关掉窗口后结束）'),
       confirm: flag('命令行里确认执行写入交互（不加 --handoff 时需要；MCP 调用前由 AI 先征得用户许可）'),
-      webvpn: flag('经 WebVPN 访问（校外访问纯内网或 10.x.x.x 地址时使用）'),
+      webvpn: flag('强制经 WebVPN 访问（访问 10.x.x.x 校园内网地址时使用）'),
       wait: int('执行完步骤后等页面更新几秒，默认 2', 1, 15),
       maxChars: int('正文最多返回多少字，默认 20000', 1000, 100_000),
     },
@@ -118,14 +139,12 @@ export const EHALL_OPS: Op[] = [
       if (!a.handoff && !steps.length) {
         throw new FduError('BAD_ARGS', '没有提供 --steps，也没有加 --handoff。', '传 --steps 执行交互步骤，或加 --handoff 打开可见浏览器人工操作。');
       }
-      // 提前校验 upload 文件存在且路径合法（MCP 里只能读当前目录下的文件）
       for (const s of steps) {
         if (s.action === 'upload') {
           const p = outPath(ctx, s.file, '');
           if (!existsSync(p)) throw new FduError('NOT_FOUND', `要上传的文件不存在：${p}`);
         }
       }
-      // 命令行直接执行写入交互时，要求 --confirm 或终端内人工确认（MCP 由客户端确认 + 工具说明要求 AI 先征得用户许可）
       if (!ctx.mcp && !a.handoff && !a.confirm) {
         if (!ctx.prompt) {
           throw new FduError('PERMISSION', '执行学校系统写入交互前需要明确确认。', '确认步骤无误后加上 --confirm，或加 --handoff 在可见浏览器里人工核对后提交。');
@@ -135,8 +154,7 @@ export const EHALL_OPS: Op[] = [
         const ans = (await ctx.prompt('确认执行以上交互操作？输入 y 确认，其他取消：')).trim().toLowerCase();
         if (ans !== 'y' && ans !== 'yes') throw new FduError('PERMISSION', '已取消操作。');
       }
-      if (viaWebvpn) await ensureWebvpn(ctx.session);
-      const snap = await ctx.session.inspectPage(targetUrl, {
+      const snap = await openWithAutoWebvpn(ctx, targetUrl, viaWebvpn, {
         waitMs: (a.wait ?? 2) * 1000,
         timeoutMs: 30_000,
         platform: 'jwfw',

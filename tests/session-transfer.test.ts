@@ -101,4 +101,21 @@ describe('登录记录', () => {
     s.noteExpired();
     expect(s.loginLog()!.lastedHours).toHaveLength(1);
   });
+
+  it('环境变量 FDU_SESSION 自动导入登录态，且不覆盖本机更新的登录', async () => {
+    const { hydrateSessionFromEnv } = await import('../src/services/session-transfer');
+    process.env.FDU_HOME = mkdtempSync(join(tmpdir(), 'fdu-'));
+    const store = new Store();
+    const older = packSession({ 'state.json': { cookies: [{ name: 'old' }], origins: [] } }, Date.parse('2026-12-01T00:00:00Z'));
+    const newer = packSession({ 'state.json': { cookies: [{ name: 'new' }], origins: [] } }, Date.parse('2026-12-05T00:00:00Z'));
+
+    expect(hydrateSessionFromEnv(store, { FDU_SESSION: 'bad-token' })).toBe(false);
+    expect(hydrateSessionFromEnv(store, { FDU_SESSION: older })).toBe(true);
+    expect((store.readJson<{ cookies: { name: string }[] }>('state.json'))?.cookies[0].name).toBe('old');
+    // 同一份旧环境变量不会重复覆盖
+    expect(hydrateSessionFromEnv(store, { FDU_SESSION: older })).toBe(false);
+    // 更新的环境变量会自动刷新
+    expect(hydrateSessionFromEnv(store, { FDU_SESSION: newer })).toBe(true);
+    expect((store.readJson<{ cookies: { name: string }[] }>('state.json'))?.cookies[0].name).toBe('new');
+  });
 });

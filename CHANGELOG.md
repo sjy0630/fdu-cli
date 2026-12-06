@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.4.1 — 2026-12-06
+
+- Agent / 沙箱登录体验优化：
+  - 支持环境变量 `FDU_SESSION` 自动导入登录态（将 `fdu auth export` 的文本配进环境变量即可免交互使用，新版导出自动覆盖旧状态）
+  - 新增 `fdu auth keepalive`（同时提供 MCP `auth_keepalive`）：纯 HTTP 轻量刷新 UIS / eLearning / 教务会话并写回 `state.json`，配合定时任务可长期保活
+  - 支持 `FDU_CDP_URL` 复用本机已打开的 Chrome（绕过沙箱禁止拉起浏览器限制，退出时不关闭用户浏览器），新增 `fdu login --cdp <url>` 一键从已登录复旦的 Chrome 同步 Cookie
+- ehall 易用性补强：`ehall.read` / `ehall.act` 直连超时或连不上时自动改走 WebVPN 重试；`ehall.apps` 标注仅支持微信 / 小程序的服务（`wechatOnly: true`）
+
 ## 0.4.0 — 2026-12-06
 
 - 新增 `ehall` 网上办事与通用校内页面能力（复用复旦统一身份认证）：

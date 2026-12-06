@@ -31,15 +31,21 @@ async function readStdin(): Promise<string> {
 
 export const AUTH_OPS: Op[] = [
   op({
-    name: 'auth.login', summary: '登录复旦统一身份认证：打开浏览器，你自己输入账号密码、完成二次验证；之后 eLearning、教务、校园卡等共用这个登录。MCP 里最多等 50 秒：用户还没完成时返回 pending，窗口保持打开，完成后用 auth_status 确认。',
+    name: 'auth.login', summary: '登录复旦统一身份认证：打开浏览器，你自己输入账号密码、完成二次验证；之后 eLearning、教务、校园卡等共用这个登录。也支持 --cdp 直接从已登录复旦的本机 Chrome 同步 Cookie。MCP 里最多等 50 秒：用户还没完成时返回 pending，窗口保持打开，完成后用 auth_status 确认。',
     login: 'none', effect: 'auth', mcpOmit: ['force'],
     params: {
       webvpn: flag('顺便建立 WebVPN 会话（校外访问树洞需要）'),
       force: flag('丢弃已有登录状态，重新登录'),
       url: z.string().url().optional().describe('打开这个页面完成登录或二次验证（如某些页面要求微信扫码），回到这个页面后窗口自动关闭'),
+      cdp: z.string().url().optional().describe('连接已打开的本机 Chrome 调试端口（如 http://127.0.0.1:9222）直接同步其中的复旦登录状态，免去重新登录'),
     },
-    examples: ['fdu login', 'fdu login --webvpn', 'fdu login --url https://my.fudan.edu.cn/simple_list/stqk'],
+    examples: ['fdu login', 'fdu login --webvpn', 'fdu login --cdp http://127.0.0.1:9222', 'fdu login --url https://my.fudan.edu.cn/simple_list/stqk'],
     async run(ctx, a) {
+      if (a.cdp) {
+        const imported = await ctx.session.importFromCdp(a.cdp);
+        const [elearningStatus, jwfw] = await Promise.all([platformStatus(ctx.session, 'elearning'), platformStatus(ctx.session, 'jwfw')]);
+        return { loggedIn: elearningStatus === 'ok' || jwfw === 'ok', via: 'cdp', cookies: imported.cookies, uis: { elearning: elearningStatus, jwfw }, stateFile: ctx.store.path('state.json') };
+      }
       if (ctx.waitMs) {
         // MCP：在后台登录，最多等 ctx.waitMs；等不到先告诉 AI 在等用户
         const r = await runLoginTask(ctx, async () => {
@@ -73,6 +79,21 @@ export const AUTH_OPS: Op[] = [
         login: loginSummary(ctx),
         profileDir: ctx.store.dir,
       };
+    },
+  }),
+  op({
+    name: 'auth.keepalive', summary: '轻量刷新复旦统一身份认证、eLearning 与教务会话并将续期后的 Cookie 写回 state.json（不开浏览器）。配合每天定时运行可长期保活，大幅减少重新登录次数。',
+    login: 'uis', effect: 'read', cache: false, params: {},
+    examples: ['fdu auth keepalive'],
+    async run(ctx) {
+      if (!ctx.session.hasState()) throw new FduError('NEED_LOGIN', '还没有登录复旦账号，无法保活。', '先运行 `fdu login`，或设置环境变量 FDU_SESSION。');
+      // 轻触 UIS、eLearning、教务系统，触发服务端滑动续期并把新 Cookie 写回 state.json
+      await ctx.session.raw('https://id.fudan.edu.cn/idp/profile/SAML2/Redirect/SSO', { timeoutMs: 10_000, retries: 0 }).catch(() => undefined);
+      const [elearningStatus, jwfw] = await Promise.all([platformStatus(ctx.session, 'elearning'), platformStatus(ctx.session, 'jwfw')]);
+      await ctx.session.save();
+      const alive = elearningStatus === 'ok' || jwfw === 'ok';
+      if (!alive) throw new FduError('NEED_LOGIN', '复旦账号会话已过期，无法保活。', '运行 `fdu login` 重新登录，或在宿主机重新 `fdu auth export` 更新 FDU_SESSION。');
+      return { alive: true, uis: { elearning: elearningStatus, jwfw }, saved: true, at: new Date(ctx.now()).toISOString() };
     },
   }),
   op({

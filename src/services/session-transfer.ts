@@ -64,3 +64,25 @@ export function ago(iso: string | undefined, now = Date.now()): string | undefin
   if (mins < 48 * 60) return `${Math.round(mins / 60)} 小时前`;
   return `${Math.round(mins / 1440)} 天前`;
 }
+
+/**
+ * 从环境变量 FDU_SESSION 自动导入登录状态（适合无桌面沙箱、容器、云端 Agent）：
+ * 仅在本地还没有 state.json，或环境变量里的导出时间更新时写入，避免覆盖本机刚续期的新状态。
+ */
+export function hydrateSessionFromEnv(
+  store: { readJson<T>(name: string): T | null; writeJson(name: string, value: unknown): void; remove(name: string): boolean },
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const raw = env.FDU_SESSION?.trim();
+  if (!raw) return false;
+  let bundle: TransferBundle;
+  try { bundle = unpackSession(raw); } catch { return false; }
+  if (!bundle.files['state.json']) return false;
+  const existing = store.readJson<{ lastLoginAt?: string; via?: string }>('login.json');
+  const hasState = !!store.readJson('state.json');
+  if (hasState && existing?.lastLoginAt && existing.lastLoginAt >= bundle.exportedAt) return false;
+  for (const [name, value] of Object.entries(bundle.files)) store.writeJson(name, value);
+  store.remove('net.json');
+  store.writeJson('login.json', { ...existing, lastLoginAt: bundle.exportedAt, via: 'env' });
+  return true;
+}

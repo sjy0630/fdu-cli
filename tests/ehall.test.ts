@@ -83,6 +83,12 @@ describe('ehall 服务搜索与详情接口', () => {
       id: '30187', name: '奖学金申请', category: '奖助勤贷', department: '学生工作部',
       url: 'https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp', description: '本科生奖学金申请与查询', inschoolOnly: true,
     }]);
+
+    const wxOnly = JSON.stringify({
+      e: 0, m: 'ok',
+      d: { list: [{ id: 99999, name: '校园小程序服务', extra_url: { wechat_xcx_appid: 'wx123456' } }] },
+    });
+    expect(parseEhallAppsResponse(wxOnly)).toEqual([{ id: '99999', name: '校园小程序服务', wechatOnly: true }]);
   });
 
   it('未登录 ehall 时自动走 CAS 单点登录再搜索，并对缺少链接的结果自动补查详情', async () => {

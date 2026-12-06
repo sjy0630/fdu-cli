@@ -103,7 +103,9 @@ args = ["mcp"]
 
 - 关掉自动弹窗：设置环境变量 `FDU_AUTO_LOGIN=0`；改等待时间：`FDU_LOGIN_WAIT=秒数`（命令行）、`FDU_MCP_LOGIN_WAIT=秒数`（MCP）
 - 手动完成某个页面的登录或二次验证：`fdu login --url <页面地址>`（`NEED_LOGIN` 的提示里会给出地址）
-- **没有屏幕的电脑（虚拟机、服务器、给 AI 用的沙箱）**：在自己电脑上 `fdu login`，再 `fdu auth export` 导出一段文本；到那台电脑上运行 `fdu auth import`，粘贴后回车（或 `fdu auth import --file 文件`、`cat 文件 | fdu auth import`）。带走的是复旦账号、WebVPN、图书馆、树洞的登录状态，不带邮箱密码。这段文本能代表你登录学校系统，只在自己的设备之间传。登录过期后重新导一次
+- **没有屏幕 / Agent 沙箱环境**：在自己电脑上 `fdu login`，再 `fdu auth export` 导出一段文本；可以把它直接设为沙箱环境变量 `FDU_SESSION="fdu-session-v1:..."`（启动即自动导入，无需交互），或在目标电脑上运行 `fdu auth import` 粘贴导入。带走的是复旦账号、WebVPN、图书馆、树洞的登录状态，不带邮箱密码。
+- **沙箱拉不起新浏览器 / 想直接复用已登录的 Chrome**：启动本机 Chrome 时加上 `--remote-debugging-port=9222`，然后设置 `FDU_CDP_URL=http://127.0.0.1:9222`（`fdu` 会复用这个浏览器且退出时不关它）；也可以用 `fdu login --cdp http://127.0.0.1:9222` 一键同步 Chrome 里的复旦登录状态。
+- **长期保活（减少重复登录）**：复旦会话属于闲置过期，配合定时任务每天跑一次 `fdu auth keepalive`（纯 HTTP 刷新并写回 Cookie，不开浏览器）可长期续期。
 - `fdu status` 看各账号的状态，以及上次登录 / 导入是什么时候、之前几次登录各保持了多久（学校没有公开有效期，这是实际观察）。登录状态保存在本机，每次查询都会把学校续期后的状态写回去；能保持多久由学校决定
 
 ## 帮助

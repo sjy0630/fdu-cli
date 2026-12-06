@@ -87,7 +87,7 @@ describe('MCP 里登录不阻塞', () => {
   });
 
   it('MCP 里看不到会丢登录状态的 force 和会覆盖文件的 overwrite', () => {
-    expect(Object.keys(mcpShape(findOp('auth.login')!))).toEqual(['webvpn', 'url']);
+    expect(Object.keys(mcpShape(findOp('auth.login')!))).toEqual(['webvpn', 'url', 'cdp']);
     expect(Object.keys(mcpShape(findOp('calendar.export')!))).not.toContain('overwrite');
   });
 });

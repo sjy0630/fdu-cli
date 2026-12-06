@@ -3,6 +3,7 @@ import { FduError } from './errors';
 import { isUisLoginUrl, NeedLoginError, type FudanPlatform } from './fudan-auth';
 import type { CampusReader } from './types';
 import type { Store } from './store';
+import { hydrateSessionFromEnv } from '../services/session-transfer';
 
 export type StorageState = Awaited<ReturnType<APIRequestContext['storageState']>>;
 export interface RawResponse { status: number; url: string; contentType: string; text: string }
@@ -99,6 +100,8 @@ export function proxyFromEnv(env: NodeJS.ProcessEnv = process.env): { server: st
 export class Session {
   private ctx?: APIRequestContext;
   private browser?: Browser;
+  /** 连接的是用户本机已打开的浏览器（FDU_CDP_URL），退出时绝不能关掉它 */
+  private externalBrowser = false;
   private dirty = false;
   /** 这次运行里在浏览器里拿到过 Cookie（登录过程中，还没写到 state.json） */
   private fromBrowser = false;
@@ -113,15 +116,17 @@ export class Session {
   /** 常驻的无界面浏览器页面：只认真浏览器请求的系统（WebVPN）在这里发请求 */
   private bpage?: { context: BrowserContext; page: Page };
 
-  constructor(private readonly store: Store, private readonly opts: { browserPath?: string; headed?: boolean } = {}) {}
+  constructor(private readonly store: Store, private readonly opts: { browserPath?: string; headed?: boolean; cdpUrl?: string } = {}) {
+    hydrateSessionFromEnv(store);
+  }
 
   hasState(): boolean { return !!this.store.readJson<StorageState>(STATE); }
 
   /**
-   * 记下登录时间（login / import），以及发现登录过期的时间：
+   * 记下登录时间（login / import / cdp），以及发现登录过期的时间：
    * 用来回答「登录能保持多久」——学校没有公开，只能看实际情况。只记时间，不记账号。
    */
-  noteLogin(via: 'login' | 'import'): void {
+  noteLogin(via: 'login' | 'import' | 'cdp'): void {
     const prev = this.store.readJson<LoginLog>(LOGIN_LOG) ?? {};
     this.store.writeJson(LOGIN_LOG, { ...prev, lastLoginAt: new Date().toISOString(), via });
   }
@@ -188,8 +193,24 @@ export class Session {
     return res;
   }
 
-  /** 找浏览器：FDU_BROWSER 指定的路径 → 本机 Chrome → Edge → Playwright 自带的 Chromium */
+  /** 找浏览器：FDU_CDP_URL 已打开的浏览器 → FDU_BROWSER 指定的路径 → 本机 Chrome → Edge → Playwright 自带的 Chromium */
   async launch(headless: boolean): Promise<Browser> {
+    const cdpUrl = this.opts.cdpUrl ?? process.env.FDU_CDP_URL;
+    if (cdpUrl) {
+      const started = Date.now();
+      try {
+        const b = await chromium.connectOverCDP(cdpUrl, { timeout: 10_000 });
+        this.externalBrowser = true;
+        debugTime(`连接已有浏览器（CDP ${cdpUrl}）`, undefined, started);
+        return b;
+      } catch (e) {
+        throw new FduError(
+          'NO_BROWSER',
+          `连不上 FDU_CDP_URL（${cdpUrl}）：${String((e as Error).message ?? e).split('\n')[0].slice(0, 160)}`,
+          '确认 Chrome 已带 --remote-debugging-port=9222 启动，或取消设置 FDU_CDP_URL。',
+        );
+      }
+    }
     const path = this.opts.browserPath ?? process.env.FDU_BROWSER;
     const options = { headless: !(!headless || !!this.opts.headed), args: chromiumArgs() };
     // 依次试：指定的路径 → Chrome → Edge → Playwright 自带的 Chromium；每一种失败的原因都记下来
@@ -206,8 +227,34 @@ export class Session {
     const missing = failures.every((f) => /Executable doesn't exist|Chromium distribution .* is not found|not found at|ENOENT/i.test(f));
     throw new FduError('NO_BROWSER', `${missing ? '没有找到 Chrome 或 Edge 浏览器' : '浏览器启动失败'}。登录和部分页面需要用浏览器打开。试过：${failures.join('；')}`,
       missing
-        ? '安装 Chrome / Edge；或者设置 FDU_BROWSER 为 Chromium 内核浏览器的路径；或者运行 npx playwright install chromium。'
-        : '在容器或 root 下运行时已自动加了 --no-sandbox；还需要别的启动参数时用 FDU_CHROMIUM_ARGS 补（空格分开），或用 FDU_BROWSER 换一个浏览器。');
+        ? '安装 Chrome / Edge；或者设置 FDU_BROWSER 为 Chromium 内核浏览器的路径；或者设置 FDU_CDP_URL=http://127.0.0.1:9222 连接已打开的 Chrome。'
+        : '在容器、沙箱或 root 下运行时，可设置 FDU_CDP_URL 连接宿主机 Chrome，或用 FDU_CHROMIUM_ARGS 补参数，或在宿主机 fdu auth export 后设置 FDU_SESSION 环境变量。');
+  }
+
+  /** 从已打开的本机 Chrome（CDP）直接读取复旦相关 Cookie 并保存到 state.json，免去重复输密码扫码 */
+  async importFromCdp(cdpUrl: string): Promise<{ cookies: number }> {
+    const browser = await chromium.connectOverCDP(cdpUrl, { timeout: 10_000 }).catch((e) => {
+      throw new FduError('NO_BROWSER', `连不上浏览器调试端口（${cdpUrl}）：${String((e as Error).message ?? e).split('\n')[0].slice(0, 160)}`, '启动 Chrome 时加上 --remote-debugging-port=9222，并在里面登录复旦任意网站后再试。');
+    });
+    const ctx = browser.contexts()[0];
+    if (!ctx) throw new FduError('NEED_LOGIN', '已连接的浏览器里没有打开的上下文。', '在 Chrome 里打开并登录 elearning.fudan.edu.cn 后重试。');
+    const raw = await ctx.storageState();
+    const isFudanCookie = (d: string) => { const h = d.replace(/^\./, '').toLowerCase(); return h === 'fudan.edu.cn' || h.endsWith('.fudan.edu.cn') || h === 'fduhole.com' || h.endsWith('.fduhole.com'); };
+    const filtered: StorageState = {
+      cookies: raw.cookies.filter((c) => isFudanCookie(c.domain)),
+      origins: raw.origins.filter((o) => { try { return isFudanCookie(new URL(o.origin).hostname); } catch { return false; } }),
+    };
+    if (!filtered.cookies.length) {
+      throw new FduError('NEED_LOGIN', '在已连接的 Chrome 里没有找到复旦相关的登录 Cookie。', '先在这个 Chrome 里打开 elearning.fudan.edu.cn 登录，然后再运行一次。');
+    }
+    const old = this.ctx;
+    this.ctx = await request.newContext({ storageState: filtered, userAgent: UA, timeout: 20_000, proxy: proxyFromEnv() });
+    if (old) setTimeout(() => { void old.dispose().catch(() => undefined); }, 30_000).unref();
+    this.store.writeJson(STATE, filtered);
+    this.dirty = false;
+    this.fromBrowser = true;
+    this.noteLogin('cdp');
+    return { cookies: filtered.cookies.length };
   }
 
   /** 能不能启动无界面浏览器（fdu doctor 用），返回浏览器名称和版本 */
@@ -215,13 +262,14 @@ export class Session {
     const launching = this.launch(true);
     // 启动卡住时不让 doctor 一起卡住；超时后启动成功的浏览器也要关掉
     const browser = await withTimeout(launching, timeoutMs, `浏览器 ${timeoutMs / 1000} 秒内没有启动起来`).catch((e) => {
-      void launching.then((b) => b.close()).catch(() => undefined);
+      void launching.then((b) => { if (!this.externalBrowser) return b.close(); }).catch(() => undefined);
       throw e;
     });
     try {
+      const cdp = this.opts.cdpUrl ?? process.env.FDU_CDP_URL;
       const path = this.opts.browserPath ?? process.env.FDU_BROWSER;
-      return `${browser.browserType().name()} ${browser.version()}${path ? `（${path}）` : ''}`;
-    } finally { await browser.close().catch(() => undefined); }
+      return `${browser.browserType().name()} ${browser.version()}${cdp ? `（CDP ${cdp}）` : path ? `（${path}）` : ''}`;
+    } finally { if (!this.externalBrowser) await browser.close().catch(() => undefined); }
   }
 
   /**
@@ -272,7 +320,7 @@ export class Session {
       return html;
     } finally {
       await context.close().catch(() => undefined);
-      if (!opts.headless) await browser.close().catch(() => undefined);
+      if (!opts.headless && !this.externalBrowser) await browser.close().catch(() => undefined);
     }
   }
 
@@ -313,7 +361,7 @@ export class Session {
         }
       }
     } finally {
-      await browser.close().catch(() => undefined);
+      if (!this.externalBrowser) await browser.close().catch(() => undefined);
     }
   }
 
@@ -490,7 +538,7 @@ export class Session {
       };
     } finally {
       await context.close().catch(() => undefined);
-      if (!headless) await browser.close().catch(() => undefined);
+      if (!headless && !this.externalBrowser) await browser.close().catch(() => undefined);
     }
   }
 
@@ -583,14 +631,14 @@ export class Session {
     await this.save().catch(() => undefined);
     const browser = this.browser;
     this.browser = undefined;
-    await browser?.close().catch(() => undefined);
+    if (!this.externalBrowser) await browser?.close().catch(() => undefined);
   }
 
   async close(): Promise<void> {
     await this.dropBrowserPage();
     await this.save().catch(() => undefined);
     await this.ctx?.dispose().catch(() => undefined);
-    await this.browser?.close().catch(() => undefined);
+    if (!this.externalBrowser) await this.browser?.close().catch(() => undefined);
     this.ctx = undefined;
     this.browser = undefined;
   }

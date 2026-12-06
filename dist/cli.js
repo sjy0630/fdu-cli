@@ -78,6 +78,68 @@ function toFduError(e) {
   return new FduError("UPSTREAM", message.slice(0, 400));
 }
 
+// src/services/session-transfer.ts
+import { gunzipSync, gzipSync } from "node:zlib";
+var TRANSFER_FILES = ["state.json", "library.json", "hole.json"];
+var PREFIX = "fdu-session-v1:";
+function packSession(files, now = Date.now()) {
+  const bundle = { v: 1, exportedAt: new Date(now).toISOString(), files };
+  return PREFIX + gzipSync(Buffer.from(JSON.stringify(bundle))).toString("base64url");
+}
+function unpackSession(text2) {
+  const s = text2.replace(/\s+/g, "");
+  const at = s.indexOf(PREFIX);
+  if (at < 0) throw new Error("\u8FD9\u4E0D\u662F fdu auth export \u5BFC\u51FA\u7684\u5185\u5BB9\uFF08\u5E94\u8BE5\u4EE5 fdu-session-v1: \u5F00\u5934\uFF09\u3002");
+  let bundle;
+  try {
+    bundle = JSON.parse(gunzipSync(Buffer.from(s.slice(at + PREFIX.length), "base64url")).toString("utf8"));
+  } catch {
+    throw new Error("\u5BFC\u51FA\u7684\u5185\u5BB9\u4E0D\u5B8C\u6574\uFF08\u53EF\u80FD\u590D\u5236\u65F6\u5C11\u4E86\u4E00\u622A\uFF09\uFF0C\u8BF7\u91CD\u65B0\u590D\u5236\u6574\u6BB5\u3002");
+  }
+  if (bundle?.v !== 1 || typeof bundle.files !== "object" || !bundle.files) throw new Error("\u5BFC\u51FA\u7684\u5185\u5BB9\u7248\u672C\u4E0D\u5BF9\uFF0C\u8BF7\u4E24\u8FB9\u90FD\u66F4\u65B0\u5230\u6700\u65B0\u7248 fdu\u3002");
+  for (const name of Object.keys(bundle.files)) if (!TRANSFER_FILES.includes(name)) delete bundle.files[name];
+  return bundle;
+}
+function cookieExpiry(state, now = Date.now()) {
+  const cookies = (state?.cookies ?? []).filter((c) => c.domain.replace(/^\./, "").endsWith("fudan.edu.cn"));
+  const bySite = /* @__PURE__ */ new Map();
+  for (const c of cookies) {
+    const site = c.domain.replace(/^\./, "");
+    bySite.set(site, [...bySite.get(site) ?? [], c]);
+  }
+  return [...bySite.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([site, list2]) => ({
+    site,
+    persistent: list2.filter((c) => c.expires > 0 && c.expires * 1e3 > now).map((c) => ({ name: c.name, expiresAt: new Date(c.expires * 1e3).toISOString(), daysLeft: Math.round((c.expires * 1e3 - now) / 864e5 * 10) / 10 })).sort((a, b) => a.daysLeft - b.daysLeft),
+    sessionOnly: list2.filter((c) => !(c.expires > 0)).length
+  }));
+}
+function ago(iso, now = Date.now()) {
+  if (!iso) return void 0;
+  const mins = Math.round((now - Date.parse(iso)) / 6e4);
+  if (!Number.isFinite(mins)) return void 0;
+  if (mins < 60) return `${Math.max(mins, 0)} \u5206\u949F\u524D`;
+  if (mins < 48 * 60) return `${Math.round(mins / 60)} \u5C0F\u65F6\u524D`;
+  return `${Math.round(mins / 1440)} \u5929\u524D`;
+}
+function hydrateSessionFromEnv(store, env = process.env) {
+  const raw = env.FDU_SESSION?.trim();
+  if (!raw) return false;
+  let bundle;
+  try {
+    bundle = unpackSession(raw);
+  } catch {
+    return false;
+  }
+  if (!bundle.files["state.json"]) return false;
+  const existing = store.readJson("login.json");
+  const hasState = !!store.readJson("state.json");
+  if (hasState && existing?.lastLoginAt && existing.lastLoginAt >= bundle.exportedAt) return false;
+  for (const [name, value] of Object.entries(bundle.files)) store.writeJson(name, value);
+  store.remove("net.json");
+  store.writeJson("login.json", { ...existing, lastLoginAt: bundle.exportedAt, via: "env" });
+  return true;
+}
+
 // src/core/session.ts
 var STATE = "state.json";
 var LOGIN_LOG = "login.json";
@@ -135,11 +197,14 @@ var Session = class {
   constructor(store, opts = {}) {
     this.store = store;
     this.opts = opts;
+    hydrateSessionFromEnv(store);
   }
   store;
   opts;
   ctx;
   browser;
+  /** 连接的是用户本机已打开的浏览器（FDU_CDP_URL），退出时绝不能关掉它 */
+  externalBrowser = false;
   dirty = false;
   /** 这次运行里在浏览器里拿到过 Cookie（登录过程中，还没写到 state.json） */
   fromBrowser = false;
@@ -161,7 +226,7 @@ var Session = class {
     return !!this.store.readJson(STATE);
   }
   /**
-   * 记下登录时间（login / import），以及发现登录过期的时间：
+   * 记下登录时间（login / import / cdp），以及发现登录过期的时间：
    * 用来回答「登录能保持多久」——学校没有公开，只能看实际情况。只记时间，不记账号。
    */
   noteLogin(via) {
@@ -224,8 +289,24 @@ var Session = class {
     if (isUisLoginUrl(res.url)) throw new NeedLoginError(platform, void 0, { url });
     return res;
   }
-  /** 找浏览器：FDU_BROWSER 指定的路径 → 本机 Chrome → Edge → Playwright 自带的 Chromium */
+  /** 找浏览器：FDU_CDP_URL 已打开的浏览器 → FDU_BROWSER 指定的路径 → 本机 Chrome → Edge → Playwright 自带的 Chromium */
   async launch(headless) {
+    const cdpUrl = this.opts.cdpUrl ?? process.env.FDU_CDP_URL;
+    if (cdpUrl) {
+      const started = Date.now();
+      try {
+        const b = await chromium.connectOverCDP(cdpUrl, { timeout: 1e4 });
+        this.externalBrowser = true;
+        debugTime(`\u8FDE\u63A5\u5DF2\u6709\u6D4F\u89C8\u5668\uFF08CDP ${cdpUrl}\uFF09`, void 0, started);
+        return b;
+      } catch (e) {
+        throw new FduError(
+          "NO_BROWSER",
+          `\u8FDE\u4E0D\u4E0A FDU_CDP_URL\uFF08${cdpUrl}\uFF09\uFF1A${String(e.message ?? e).split("\n")[0].slice(0, 160)}`,
+          "\u786E\u8BA4 Chrome \u5DF2\u5E26 --remote-debugging-port=9222 \u542F\u52A8\uFF0C\u6216\u53D6\u6D88\u8BBE\u7F6E FDU_CDP_URL\u3002"
+        );
+      }
+    }
     const path = this.opts.browserPath ?? process.env.FDU_BROWSER;
     const options = { headless: !(!headless || !!this.opts.headed), args: chromiumArgs() };
     const tries = path ? [[`FDU_BROWSER\uFF08${path}\uFF09`, () => chromium.launch({ ...options, executablePath: path })]] : [["Chrome", () => chromium.launch({ ...options, channel: "chrome" })], ["Edge", () => chromium.launch({ ...options, channel: "msedge" })], ["Playwright \u81EA\u5E26\u7684 Chromium", () => chromium.launch(options)]];
@@ -244,21 +325,60 @@ var Session = class {
     throw new FduError(
       "NO_BROWSER",
       `${missing ? "\u6CA1\u6709\u627E\u5230 Chrome \u6216 Edge \u6D4F\u89C8\u5668" : "\u6D4F\u89C8\u5668\u542F\u52A8\u5931\u8D25"}\u3002\u767B\u5F55\u548C\u90E8\u5206\u9875\u9762\u9700\u8981\u7528\u6D4F\u89C8\u5668\u6253\u5F00\u3002\u8BD5\u8FC7\uFF1A${failures.join("\uFF1B")}`,
-      missing ? "\u5B89\u88C5 Chrome / Edge\uFF1B\u6216\u8005\u8BBE\u7F6E FDU_BROWSER \u4E3A Chromium \u5185\u6838\u6D4F\u89C8\u5668\u7684\u8DEF\u5F84\uFF1B\u6216\u8005\u8FD0\u884C npx playwright install chromium\u3002" : "\u5728\u5BB9\u5668\u6216 root \u4E0B\u8FD0\u884C\u65F6\u5DF2\u81EA\u52A8\u52A0\u4E86 --no-sandbox\uFF1B\u8FD8\u9700\u8981\u522B\u7684\u542F\u52A8\u53C2\u6570\u65F6\u7528 FDU_CHROMIUM_ARGS \u8865\uFF08\u7A7A\u683C\u5206\u5F00\uFF09\uFF0C\u6216\u7528 FDU_BROWSER \u6362\u4E00\u4E2A\u6D4F\u89C8\u5668\u3002"
+      missing ? "\u5B89\u88C5 Chrome / Edge\uFF1B\u6216\u8005\u8BBE\u7F6E FDU_BROWSER \u4E3A Chromium \u5185\u6838\u6D4F\u89C8\u5668\u7684\u8DEF\u5F84\uFF1B\u6216\u8005\u8BBE\u7F6E FDU_CDP_URL=http://127.0.0.1:9222 \u8FDE\u63A5\u5DF2\u6253\u5F00\u7684 Chrome\u3002" : "\u5728\u5BB9\u5668\u3001\u6C99\u7BB1\u6216 root \u4E0B\u8FD0\u884C\u65F6\uFF0C\u53EF\u8BBE\u7F6E FDU_CDP_URL \u8FDE\u63A5\u5BBF\u4E3B\u673A Chrome\uFF0C\u6216\u7528 FDU_CHROMIUM_ARGS \u8865\u53C2\u6570\uFF0C\u6216\u5728\u5BBF\u4E3B\u673A fdu auth export \u540E\u8BBE\u7F6E FDU_SESSION \u73AF\u5883\u53D8\u91CF\u3002"
     );
+  }
+  /** 从已打开的本机 Chrome（CDP）直接读取复旦相关 Cookie 并保存到 state.json，免去重复输密码扫码 */
+  async importFromCdp(cdpUrl) {
+    const browser = await chromium.connectOverCDP(cdpUrl, { timeout: 1e4 }).catch((e) => {
+      throw new FduError("NO_BROWSER", `\u8FDE\u4E0D\u4E0A\u6D4F\u89C8\u5668\u8C03\u8BD5\u7AEF\u53E3\uFF08${cdpUrl}\uFF09\uFF1A${String(e.message ?? e).split("\n")[0].slice(0, 160)}`, "\u542F\u52A8 Chrome \u65F6\u52A0\u4E0A --remote-debugging-port=9222\uFF0C\u5E76\u5728\u91CC\u9762\u767B\u5F55\u590D\u65E6\u4EFB\u610F\u7F51\u7AD9\u540E\u518D\u8BD5\u3002");
+    });
+    const ctx = browser.contexts()[0];
+    if (!ctx) throw new FduError("NEED_LOGIN", "\u5DF2\u8FDE\u63A5\u7684\u6D4F\u89C8\u5668\u91CC\u6CA1\u6709\u6253\u5F00\u7684\u4E0A\u4E0B\u6587\u3002", "\u5728 Chrome \u91CC\u6253\u5F00\u5E76\u767B\u5F55 elearning.fudan.edu.cn \u540E\u91CD\u8BD5\u3002");
+    const raw = await ctx.storageState();
+    const isFudanCookie = (d) => {
+      const h = d.replace(/^\./, "").toLowerCase();
+      return h === "fudan.edu.cn" || h.endsWith(".fudan.edu.cn") || h === "fduhole.com" || h.endsWith(".fduhole.com");
+    };
+    const filtered = {
+      cookies: raw.cookies.filter((c) => isFudanCookie(c.domain)),
+      origins: raw.origins.filter((o) => {
+        try {
+          return isFudanCookie(new URL(o.origin).hostname);
+        } catch {
+          return false;
+        }
+      })
+    };
+    if (!filtered.cookies.length) {
+      throw new FduError("NEED_LOGIN", "\u5728\u5DF2\u8FDE\u63A5\u7684 Chrome \u91CC\u6CA1\u6709\u627E\u5230\u590D\u65E6\u76F8\u5173\u7684\u767B\u5F55 Cookie\u3002", "\u5148\u5728\u8FD9\u4E2A Chrome \u91CC\u6253\u5F00 elearning.fudan.edu.cn \u767B\u5F55\uFF0C\u7136\u540E\u518D\u8FD0\u884C\u4E00\u6B21\u3002");
+    }
+    const old = this.ctx;
+    this.ctx = await request.newContext({ storageState: filtered, userAgent: UA, timeout: 2e4, proxy: proxyFromEnv() });
+    if (old) setTimeout(() => {
+      void old.dispose().catch(() => void 0);
+    }, 3e4).unref();
+    this.store.writeJson(STATE, filtered);
+    this.dirty = false;
+    this.fromBrowser = true;
+    this.noteLogin("cdp");
+    return { cookies: filtered.cookies.length };
   }
   /** 能不能启动无界面浏览器（fdu doctor 用），返回浏览器名称和版本 */
   async probeBrowser(timeoutMs = 15e3) {
     const launching = this.launch(true);
     const browser = await withTimeout(launching, timeoutMs, `\u6D4F\u89C8\u5668 ${timeoutMs / 1e3} \u79D2\u5185\u6CA1\u6709\u542F\u52A8\u8D77\u6765`).catch((e) => {
-      void launching.then((b) => b.close()).catch(() => void 0);
+      void launching.then((b) => {
+        if (!this.externalBrowser) return b.close();
+      }).catch(() => void 0);
       throw e;
     });
     try {
+      const cdp = this.opts.cdpUrl ?? process.env.FDU_CDP_URL;
       const path = this.opts.browserPath ?? process.env.FDU_BROWSER;
-      return `${browser.browserType().name()} ${browser.version()}${path ? `\uFF08${path}\uFF09` : ""}`;
+      return `${browser.browserType().name()} ${browser.version()}${cdp ? `\uFF08CDP ${cdp}\uFF09` : path ? `\uFF08${path}\uFF09` : ""}`;
     } finally {
-      await browser.close().catch(() => void 0);
+      if (!this.externalBrowser) await browser.close().catch(() => void 0);
     }
   }
   /**
@@ -308,7 +428,7 @@ var Session = class {
       return html;
     } finally {
       await context.close().catch(() => void 0);
-      if (!opts.headless) await browser.close().catch(() => void 0);
+      if (!opts.headless && !this.externalBrowser) await browser.close().catch(() => void 0);
     }
   }
   /**
@@ -361,7 +481,7 @@ var Session = class {
         }
       }
     } finally {
-      await browser.close().catch(() => void 0);
+      if (!this.externalBrowser) await browser.close().catch(() => void 0);
     }
   }
   /** 页面脚本渲染完再读（只读页面内容，不点击、不提交） */
@@ -528,7 +648,7 @@ var Session = class {
       };
     } finally {
       await context.close().catch(() => void 0);
-      if (!headless) await browser.close().catch(() => void 0);
+      if (!headless && !this.externalBrowser) await browser.close().catch(() => void 0);
     }
   }
   /** 校内系统的读取接口（给各服务模块用） */
@@ -621,13 +741,13 @@ var Session = class {
     await this.save().catch(() => void 0);
     const browser = this.browser;
     this.browser = void 0;
-    await browser?.close().catch(() => void 0);
+    if (!this.externalBrowser) await browser?.close().catch(() => void 0);
   }
   async close() {
     await this.dropBrowserPage();
     await this.save().catch(() => void 0);
     await this.ctx?.dispose().catch(() => void 0);
-    await this.browser?.close().catch(() => void 0);
+    if (!this.externalBrowser) await this.browser?.close().catch(() => void 0);
     this.ctx = void 0;
     this.browser = void 0;
   }
@@ -1261,50 +1381,6 @@ async function runDoctor(d) {
   return { healthy: !checks.some((c) => c.status === "fail"), checks };
 }
 
-// src/services/session-transfer.ts
-import { gunzipSync, gzipSync } from "node:zlib";
-var TRANSFER_FILES = ["state.json", "library.json", "hole.json"];
-var PREFIX = "fdu-session-v1:";
-function packSession(files, now = Date.now()) {
-  const bundle = { v: 1, exportedAt: new Date(now).toISOString(), files };
-  return PREFIX + gzipSync(Buffer.from(JSON.stringify(bundle))).toString("base64url");
-}
-function unpackSession(text2) {
-  const s = text2.replace(/\s+/g, "");
-  const at = s.indexOf(PREFIX);
-  if (at < 0) throw new Error("\u8FD9\u4E0D\u662F fdu auth export \u5BFC\u51FA\u7684\u5185\u5BB9\uFF08\u5E94\u8BE5\u4EE5 fdu-session-v1: \u5F00\u5934\uFF09\u3002");
-  let bundle;
-  try {
-    bundle = JSON.parse(gunzipSync(Buffer.from(s.slice(at + PREFIX.length), "base64url")).toString("utf8"));
-  } catch {
-    throw new Error("\u5BFC\u51FA\u7684\u5185\u5BB9\u4E0D\u5B8C\u6574\uFF08\u53EF\u80FD\u590D\u5236\u65F6\u5C11\u4E86\u4E00\u622A\uFF09\uFF0C\u8BF7\u91CD\u65B0\u590D\u5236\u6574\u6BB5\u3002");
-  }
-  if (bundle?.v !== 1 || typeof bundle.files !== "object" || !bundle.files) throw new Error("\u5BFC\u51FA\u7684\u5185\u5BB9\u7248\u672C\u4E0D\u5BF9\uFF0C\u8BF7\u4E24\u8FB9\u90FD\u66F4\u65B0\u5230\u6700\u65B0\u7248 fdu\u3002");
-  for (const name of Object.keys(bundle.files)) if (!TRANSFER_FILES.includes(name)) delete bundle.files[name];
-  return bundle;
-}
-function cookieExpiry(state, now = Date.now()) {
-  const cookies = (state?.cookies ?? []).filter((c) => c.domain.replace(/^\./, "").endsWith("fudan.edu.cn"));
-  const bySite = /* @__PURE__ */ new Map();
-  for (const c of cookies) {
-    const site = c.domain.replace(/^\./, "");
-    bySite.set(site, [...bySite.get(site) ?? [], c]);
-  }
-  return [...bySite.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([site, list2]) => ({
-    site,
-    persistent: list2.filter((c) => c.expires > 0 && c.expires * 1e3 > now).map((c) => ({ name: c.name, expiresAt: new Date(c.expires * 1e3).toISOString(), daysLeft: Math.round((c.expires * 1e3 - now) / 864e5 * 10) / 10 })).sort((a, b) => a.daysLeft - b.daysLeft),
-    sessionOnly: list2.filter((c) => !(c.expires > 0)).length
-  }));
-}
-function ago(iso, now = Date.now()) {
-  if (!iso) return void 0;
-  const mins = Math.round((now - Date.parse(iso)) / 6e4);
-  if (!Number.isFinite(mins)) return void 0;
-  if (mins < 60) return `${Math.max(mins, 0)} \u5206\u949F\u524D`;
-  if (mins < 48 * 60) return `${Math.round(mins / 60)} \u5C0F\u65F6\u524D`;
-  return `${Math.round(mins / 1440)} \u5929\u524D`;
-}
-
 // src/ops/relogin.ts
 var RELOGIN_LOCKS = /* @__PURE__ */ new WeakMap();
 function runLoginTask(ctx, attempt) {
@@ -1441,17 +1517,23 @@ async function readStdin() {
 var AUTH_OPS = [
   op({
     name: "auth.login",
-    summary: "\u767B\u5F55\u590D\u65E6\u7EDF\u4E00\u8EAB\u4EFD\u8BA4\u8BC1\uFF1A\u6253\u5F00\u6D4F\u89C8\u5668\uFF0C\u4F60\u81EA\u5DF1\u8F93\u5165\u8D26\u53F7\u5BC6\u7801\u3001\u5B8C\u6210\u4E8C\u6B21\u9A8C\u8BC1\uFF1B\u4E4B\u540E eLearning\u3001\u6559\u52A1\u3001\u6821\u56ED\u5361\u7B49\u5171\u7528\u8FD9\u4E2A\u767B\u5F55\u3002MCP \u91CC\u6700\u591A\u7B49 50 \u79D2\uFF1A\u7528\u6237\u8FD8\u6CA1\u5B8C\u6210\u65F6\u8FD4\u56DE pending\uFF0C\u7A97\u53E3\u4FDD\u6301\u6253\u5F00\uFF0C\u5B8C\u6210\u540E\u7528 auth_status \u786E\u8BA4\u3002",
+    summary: "\u767B\u5F55\u590D\u65E6\u7EDF\u4E00\u8EAB\u4EFD\u8BA4\u8BC1\uFF1A\u6253\u5F00\u6D4F\u89C8\u5668\uFF0C\u4F60\u81EA\u5DF1\u8F93\u5165\u8D26\u53F7\u5BC6\u7801\u3001\u5B8C\u6210\u4E8C\u6B21\u9A8C\u8BC1\uFF1B\u4E4B\u540E eLearning\u3001\u6559\u52A1\u3001\u6821\u56ED\u5361\u7B49\u5171\u7528\u8FD9\u4E2A\u767B\u5F55\u3002\u4E5F\u652F\u6301 --cdp \u76F4\u63A5\u4ECE\u5DF2\u767B\u5F55\u590D\u65E6\u7684\u672C\u673A Chrome \u540C\u6B65 Cookie\u3002MCP \u91CC\u6700\u591A\u7B49 50 \u79D2\uFF1A\u7528\u6237\u8FD8\u6CA1\u5B8C\u6210\u65F6\u8FD4\u56DE pending\uFF0C\u7A97\u53E3\u4FDD\u6301\u6253\u5F00\uFF0C\u5B8C\u6210\u540E\u7528 auth_status \u786E\u8BA4\u3002",
     login: "none",
     effect: "auth",
     mcpOmit: ["force"],
     params: {
       webvpn: flag("\u987A\u4FBF\u5EFA\u7ACB WebVPN \u4F1A\u8BDD\uFF08\u6821\u5916\u8BBF\u95EE\u6811\u6D1E\u9700\u8981\uFF09"),
       force: flag("\u4E22\u5F03\u5DF2\u6709\u767B\u5F55\u72B6\u6001\uFF0C\u91CD\u65B0\u767B\u5F55"),
-      url: z2.string().url().optional().describe("\u6253\u5F00\u8FD9\u4E2A\u9875\u9762\u5B8C\u6210\u767B\u5F55\u6216\u4E8C\u6B21\u9A8C\u8BC1\uFF08\u5982\u67D0\u4E9B\u9875\u9762\u8981\u6C42\u5FAE\u4FE1\u626B\u7801\uFF09\uFF0C\u56DE\u5230\u8FD9\u4E2A\u9875\u9762\u540E\u7A97\u53E3\u81EA\u52A8\u5173\u95ED")
+      url: z2.string().url().optional().describe("\u6253\u5F00\u8FD9\u4E2A\u9875\u9762\u5B8C\u6210\u767B\u5F55\u6216\u4E8C\u6B21\u9A8C\u8BC1\uFF08\u5982\u67D0\u4E9B\u9875\u9762\u8981\u6C42\u5FAE\u4FE1\u626B\u7801\uFF09\uFF0C\u56DE\u5230\u8FD9\u4E2A\u9875\u9762\u540E\u7A97\u53E3\u81EA\u52A8\u5173\u95ED"),
+      cdp: z2.string().url().optional().describe("\u8FDE\u63A5\u5DF2\u6253\u5F00\u7684\u672C\u673A Chrome \u8C03\u8BD5\u7AEF\u53E3\uFF08\u5982 http://127.0.0.1:9222\uFF09\u76F4\u63A5\u540C\u6B65\u5176\u4E2D\u7684\u590D\u65E6\u767B\u5F55\u72B6\u6001\uFF0C\u514D\u53BB\u91CD\u65B0\u767B\u5F55")
     },
-    examples: ["fdu login", "fdu login --webvpn", "fdu login --url https://my.fudan.edu.cn/simple_list/stqk"],
+    examples: ["fdu login", "fdu login --webvpn", "fdu login --cdp http://127.0.0.1:9222", "fdu login --url https://my.fudan.edu.cn/simple_list/stqk"],
     async run(ctx, a) {
+      if (a.cdp) {
+        const imported = await ctx.session.importFromCdp(a.cdp);
+        const [elearningStatus, jwfw] = await Promise.all([platformStatus(ctx.session, "elearning"), platformStatus(ctx.session, "jwfw")]);
+        return { loggedIn: elearningStatus === "ok" || jwfw === "ok", via: "cdp", cookies: imported.cookies, uis: { elearning: elearningStatus, jwfw }, stateFile: ctx.store.path("state.json") };
+      }
       if (ctx.waitMs) {
         const r2 = await runLoginTask(ctx, async () => {
           if (a.url) {
@@ -1492,6 +1574,24 @@ var AUTH_OPS = [
         login: loginSummary(ctx),
         profileDir: ctx.store.dir
       };
+    }
+  }),
+  op({
+    name: "auth.keepalive",
+    summary: "\u8F7B\u91CF\u5237\u65B0\u590D\u65E6\u7EDF\u4E00\u8EAB\u4EFD\u8BA4\u8BC1\u3001eLearning \u4E0E\u6559\u52A1\u4F1A\u8BDD\u5E76\u5C06\u7EED\u671F\u540E\u7684 Cookie \u5199\u56DE state.json\uFF08\u4E0D\u5F00\u6D4F\u89C8\u5668\uFF09\u3002\u914D\u5408\u6BCF\u5929\u5B9A\u65F6\u8FD0\u884C\u53EF\u957F\u671F\u4FDD\u6D3B\uFF0C\u5927\u5E45\u51CF\u5C11\u91CD\u65B0\u767B\u5F55\u6B21\u6570\u3002",
+    login: "uis",
+    effect: "read",
+    cache: false,
+    params: {},
+    examples: ["fdu auth keepalive"],
+    async run(ctx) {
+      if (!ctx.session.hasState()) throw new FduError("NEED_LOGIN", "\u8FD8\u6CA1\u6709\u767B\u5F55\u590D\u65E6\u8D26\u53F7\uFF0C\u65E0\u6CD5\u4FDD\u6D3B\u3002", "\u5148\u8FD0\u884C `fdu login`\uFF0C\u6216\u8BBE\u7F6E\u73AF\u5883\u53D8\u91CF FDU_SESSION\u3002");
+      await ctx.session.raw("https://id.fudan.edu.cn/idp/profile/SAML2/Redirect/SSO", { timeoutMs: 1e4, retries: 0 }).catch(() => void 0);
+      const [elearningStatus, jwfw] = await Promise.all([platformStatus(ctx.session, "elearning"), platformStatus(ctx.session, "jwfw")]);
+      await ctx.session.save();
+      const alive = elearningStatus === "ok" || jwfw === "ok";
+      if (!alive) throw new FduError("NEED_LOGIN", "\u590D\u65E6\u8D26\u53F7\u4F1A\u8BDD\u5DF2\u8FC7\u671F\uFF0C\u65E0\u6CD5\u4FDD\u6D3B\u3002", "\u8FD0\u884C `fdu login` \u91CD\u65B0\u767B\u5F55\uFF0C\u6216\u5728\u5BBF\u4E3B\u673A\u91CD\u65B0 `fdu auth export` \u66F4\u65B0 FDU_SESSION\u3002");
+      return { alive: true, uis: { elearning: elearningStatus, jwfw }, saved: true, at: new Date(ctx.now()).toISOString() };
     }
   }),
   op({
@@ -3908,6 +4008,8 @@ function normalizeEhallApp(raw) {
   const department = str2(o.service_depart_name) ?? str2(o.depart_name) ?? str2(o.department_name);
   const description = plainText(o.intro) ?? plainText(o.dsc) ?? plainText(o.description);
   const inschoolOnly = Number(o.restrict_inschool) === 1 ? true : void 0;
+  const extra = o.extra_url && typeof o.extra_url === "object" ? o.extra_url : {};
+  const wechatOnly = !url && (!!str2(extra.wechat_url) || !!str2(extra.xcx_appid) || !!str2(extra.wechat_xcx_appid)) ? true : void 0;
   return {
     ...id ? { id } : {},
     name,
@@ -3915,7 +4017,8 @@ function normalizeEhallApp(raw) {
     ...department ? { department } : {},
     ...url ? { url } : {},
     ...description ? { description } : {},
-    ...inschoolOnly ? { inschoolOnly } : {}
+    ...inschoolOnly ? { inschoolOnly } : {},
+    ...wechatOnly ? { wechatOnly } : {}
   };
 }
 function parseEhallAppsResponse(body3) {
@@ -4272,6 +4375,20 @@ function extractPage(snapshot, opts = {}) {
 }
 
 // src/ops/ehall.ts
+async function openWithAutoWebvpn(ctx, targetUrl, viaWebvpn, inspectOpts) {
+  if (viaWebvpn) {
+    await ensureWebvpn(ctx.session);
+    return ctx.session.inspectPage(targetUrl, inspectOpts);
+  }
+  try {
+    return await ctx.session.inspectPage(targetUrl, inspectOpts);
+  } catch (e) {
+    if (!transientError(e)) throw e;
+    ctx.log("\u76F4\u8FDE\u8D85\u65F6\u6216\u8FDE\u4E0D\u4E0A\uFF08\u53EF\u80FD\u662F\u4EC5\u9650\u6821\u5185\u7F51\u7684\u670D\u52A1\uFF09\uFF0C\u81EA\u52A8\u6539\u8D70 WebVPN \u91CD\u8BD5\u2026\u2026");
+    await ensureWebvpn(ctx.session);
+    return ctx.session.inspectPage(toWebvpnUrl(targetUrl), inspectOpts);
+  }
+}
 var StepSchema = z5.discriminatedUnion("action", [
   z5.object({ action: z5.literal("click"), text: z5.string().min(1).max(80) }),
   z5.object({ action: z5.literal("fill"), label: z5.string().min(1).max(80), value: z5.string().max(4e3) }),
@@ -4332,14 +4449,14 @@ var EHALL_OPS = [
   }),
   op({
     name: "ehall.read",
-    summary: "\u901A\u7528\u53EA\u8BFB\u9875\u9762\u8BFB\u53D6\uFF1A\u7528\u590D\u65E6\u8D26\u53F7\u4F1A\u8BDD\u5728\u65E0\u754C\u9762\u6D4F\u89C8\u5668\u91CC\u6253\u5F00\u4EFB\u610F\u590D\u65E6\u6821\u5185\u9875\u9762\uFF08*.fudan.edu.cn\uFF0C\u6216\u52A0 --webvpn \u8BBF\u95EE\u6821\u56ED\u5185\u7F51\uFF09\uFF0C\u53EF\u9009\u7528 --click \u5207\u6362 Tab / \u7FFB\u9875\uFF0C\u63D0\u53D6\u6807\u9898\u3001\u6B63\u6587\u3001\u8868\u683C\u3001\u53EF\u4EA4\u4E92\u63A7\u4EF6\uFF08controls\uFF09\u3001\u7AD9\u5185\u94FE\u63A5\u4EE5\u53CA\u8131\u654F\u540E\u7684 JSON \u6570\u636E\u3002\u53EA\u8BFB\uFF0C\u7981\u6B62\u70B9\u51FB\u63D0\u4EA4/\u5220\u9664/\u652F\u4ED8\u7C7B\u6309\u94AE\u3002",
+    summary: "\u901A\u7528\u53EA\u8BFB\u9875\u9762\u8BFB\u53D6\uFF1A\u7528\u590D\u65E6\u8D26\u53F7\u4F1A\u8BDD\u5728\u65E0\u754C\u9762\u6D4F\u89C8\u5668\u91CC\u6253\u5F00\u4EFB\u610F\u590D\u65E6\u6821\u5185\u9875\u9762\uFF08*.fudan.edu.cn\uFF0C\u76F4\u8FDE\u4E0D\u901A\u65F6\u81EA\u52A8\u5207 WebVPN\uFF09\uFF0C\u53EF\u9009\u7528 --click \u5207\u6362 Tab / \u7FFB\u9875\uFF0C\u63D0\u53D6\u6807\u9898\u3001\u6B63\u6587\u3001\u8868\u683C\u3001\u53EF\u4EA4\u4E92\u63A7\u4EF6\uFF08controls\uFF09\u3001\u7AD9\u5185\u94FE\u63A5\u4EE5\u53CA\u8131\u654F\u540E\u7684 JSON \u6570\u636E\u3002\u53EA\u8BFB\uFF0C\u7981\u6B62\u70B9\u51FB\u63D0\u4EA4/\u5220\u9664/\u652F\u4ED8\u7C7B\u6309\u94AE\u3002",
     login: "uis",
     effect: "read",
     sensitive: true,
     params: {
       url: z5.string().url().describe("\u8981\u8BFB\u53D6\u7684\u590D\u65E6\u6821\u5185\u9875\u9762\u5730\u5740\uFF08\u5982 ehall.apps \u8FD4\u56DE\u7684\u94FE\u63A5\uFF09"),
       click: z5.string().optional().describe("\u6253\u5F00\u540E\u4F9D\u6B21\u70B9\u51FB\u7684\u53EA\u8BFB Tab \u6216\u5BFC\u822A\u6587\u5B57\uFF08\u591A\u4E2A\u7528\u9017\u53F7\u5206\u5F00\uFF09\uFF0C\u5982\u300C\u6211\u7684\u7533\u8BF7\u300D\uFF1B\u7981\u6B62\u70B9\u63D0\u4EA4/\u786E\u8BA4/\u5220\u9664/\u652F\u4ED8\u7C7B\u6309\u94AE"),
-      webvpn: flag("\u7ECF WebVPN \u8BBF\u95EE\uFF08\u6821\u5916\u8BBF\u95EE\u7EAF\u5185\u7F51\u6216 10.x.x.x \u5730\u5740\u65F6\u4F7F\u7528\uFF09"),
+      webvpn: flag("\u5F3A\u5236\u7ECF WebVPN \u8BBF\u95EE\uFF08\u8BBF\u95EE 10.x.x.x \u6821\u56ED\u5185\u7F51\u5730\u5740\u65F6\u4F7F\u7528\uFF09"),
       wait: int("\u7B49\u9875\u9762\u5F02\u6B65\u6570\u636E\u52A0\u8F7D\u51E0\u79D2\uFF0C\u9ED8\u8BA4 3", 1, 15),
       maxChars: int("\u6B63\u6587\u6700\u591A\u8FD4\u56DE\u591A\u5C11\u5B57\uFF0C\u9ED8\u8BA4 20000", 1e3, 1e5)
     },
@@ -4351,8 +4468,7 @@ var EHALL_OPS = [
       if (dangerous) {
         throw new FduError("BAD_ARGS", `ehall.read \u53EA\u5141\u8BB8\u53EA\u8BFB\u5BFC\u822A\uFF0C\u4E0D\u5141\u8BB8\u70B9\u51FB\u300C${dangerous}\u300D\u3002`, "\u9700\u8981\u6267\u884C\u586B\u5199\u6216\u63D0\u4EA4\u7B49\u5199\u5165\u64CD\u4F5C\u65F6\uFF0C\u5148\u5411\u7528\u6237\u786E\u8BA4\uFF0C\u518D\u4F7F\u7528 `fdu ehall act`\u3002");
       }
-      if (viaWebvpn) await ensureWebvpn(ctx.session);
-      const snap = await ctx.session.inspectPage(targetUrl, {
+      const snap = await openWithAutoWebvpn(ctx, targetUrl, viaWebvpn, {
         waitMs: (a.wait ?? 3) * 1e3,
         timeoutMs: 3e4,
         platform: "jwfw",
@@ -4377,7 +4493,7 @@ var EHALL_OPS = [
       out: z5.string().optional().describe("download \u6B65\u9AA4\u9ED8\u8BA4\u4FDD\u5B58\u5230\u54EA\u4E2A\u76EE\u5F55\uFF08\u9ED8\u8BA4\u5F53\u524D\u76EE\u5F55\uFF0C\u4E0D\u8986\u76D6\u5DF2\u6709\u6587\u4EF6\uFF09"),
       handoff: flag("\u6253\u5F00\u53EF\u89C1\u6D4F\u89C8\u5668\u6267\u884C\u4E0A\u8FF0\u6B65\u9AA4\u540E\u505C\u4F4F\uFF0C\u7559\u7ED9\u4F60\u6838\u5BF9\u5E76\u624B\u52A8\u70B9\u6700\u7EC8\u63D0\u4EA4\uFF08\u5173\u6389\u7A97\u53E3\u540E\u7ED3\u675F\uFF09"),
       confirm: flag("\u547D\u4EE4\u884C\u91CC\u786E\u8BA4\u6267\u884C\u5199\u5165\u4EA4\u4E92\uFF08\u4E0D\u52A0 --handoff \u65F6\u9700\u8981\uFF1BMCP \u8C03\u7528\u524D\u7531 AI \u5148\u5F81\u5F97\u7528\u6237\u8BB8\u53EF\uFF09"),
-      webvpn: flag("\u7ECF WebVPN \u8BBF\u95EE\uFF08\u6821\u5916\u8BBF\u95EE\u7EAF\u5185\u7F51\u6216 10.x.x.x \u5730\u5740\u65F6\u4F7F\u7528\uFF09"),
+      webvpn: flag("\u5F3A\u5236\u7ECF WebVPN \u8BBF\u95EE\uFF08\u8BBF\u95EE 10.x.x.x \u6821\u56ED\u5185\u7F51\u5730\u5740\u65F6\u4F7F\u7528\uFF09"),
       wait: int("\u6267\u884C\u5B8C\u6B65\u9AA4\u540E\u7B49\u9875\u9762\u66F4\u65B0\u51E0\u79D2\uFF0C\u9ED8\u8BA4 2", 1, 15),
       maxChars: int("\u6B63\u6587\u6700\u591A\u8FD4\u56DE\u591A\u5C11\u5B57\uFF0C\u9ED8\u8BA4 20000", 1e3, 1e5)
     },
@@ -4407,8 +4523,7 @@ ${steps.map((s, i) => `  ${i + 1}. ${JSON.stringify(s)}`).join("\n")}`);
         const ans = (await ctx.prompt("\u786E\u8BA4\u6267\u884C\u4EE5\u4E0A\u4EA4\u4E92\u64CD\u4F5C\uFF1F\u8F93\u5165 y \u786E\u8BA4\uFF0C\u5176\u4ED6\u53D6\u6D88\uFF1A")).trim().toLowerCase();
         if (ans !== "y" && ans !== "yes") throw new FduError("PERMISSION", "\u5DF2\u53D6\u6D88\u64CD\u4F5C\u3002");
       }
-      if (viaWebvpn) await ensureWebvpn(ctx.session);
-      const snap = await ctx.session.inspectPage(targetUrl, {
+      const snap = await openWithAutoWebvpn(ctx, targetUrl, viaWebvpn, {
         waitMs: (a.wait ?? 2) * 1e3,
         timeoutMs: 3e4,
         platform: "jwfw",
@@ -6203,7 +6318,7 @@ function describeOp(op2) {
 }
 
 // src/mcp.ts
-var VERSION = true ? "0.4.0" : "0.0.0-dev";
+var VERSION = true ? "0.4.1" : "0.0.0-dev";
 var LOGIN_NOTE = {
   uis: "\u9700\u8981\u590D\u65E6\u8D26\u53F7\u767B\u5F55\uFF08\u6CA1\u767B\u5F55\u65F6\u8FD4\u56DE NEED_LOGIN\uFF0C\u8BF7\u7528\u6237\u5728\u7EC8\u7AEF\u8FD0\u884C `fdu login`\uFF0C\u6216\u8C03\u7528 auth_login\uFF09\u3002",
   hole: "\u9700\u8981\u6811\u6D1E\u8D26\u53F7\uFF08\u6CA1\u767B\u5F55\u65F6\u8FD4\u56DE NEED_HOLE_LOGIN\uFF0C\u8BF7\u7528\u6237\u5728\u7EC8\u7AEF\u8FD0\u884C `fdu hole login --email ...`\uFF09\u3002",
@@ -6389,7 +6504,7 @@ function helpOp(op2) {
 }
 
 // src/cli.ts
-var VERSION2 = true ? "0.4.0" : "0.0.0-dev";
+var VERSION2 = true ? "0.4.1" : "0.0.0-dev";
 var ALIASES = {
   login: "auth.login",
   logout: "auth.logout",
