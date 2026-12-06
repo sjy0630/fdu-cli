@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { extractEhallApps, filterEhallApps } from '../src/services/ehall';
+import { filterEhallApps, parseEhallAppsResponse, readEhallDetail, searchEhallApps } from '../src/services/ehall';
 import { extractPage, isAllowedCampusUrl, resolveCampusUrl } from '../src/services/page-read';
 import { findOp, type Ctx } from '../src/ops';
 import { runOp } from '../src/run';
@@ -67,31 +67,66 @@ describe('通用只读校内页面（page-read）', () => {
   });
 });
 
-describe('ehall 服务目录发现', () => {
-  it('合并 JSON 和 DOM 里的应用条目、去重并支持关键词和分类筛选', () => {
-    const apps = extractEhallApps({
-      url: 'https://ehall.fudan.edu.cn/',
-      html: `<html><body>
-        <a href="https://ehall.fudan.edu.cn/appShow?appId=5001">体测成绩查询</a>
-        <a href="https://ehall.fudan.edu.cn/dorm/info">我的住宿信息</a>
-        <a href="https://ehall.fudan.edu.cn/login">登录</a>
-        <a href="https://example.com/out">外部链接</a>
-      </body></html>`,
-      apiResponses: [
-        {
-          url: 'https://ehall.fudan.edu.cn/jsonp/services',
-          data: {
-            datas: [
-              { appId: '5001', name: '体测成绩查询', categoryName: '体育健康', departmentName: '体育教学部', description: '查询历年体质测试成绩' },
-              { appId: '5002', serviceName: '本科生奖学金申请', typeName: '奖助勤贷', deptName: '学工部', serviceUrl: 'https://ehall.fudan.edu.cn/appShow?appId=5002' },
-            ],
-          },
+describe('ehall 服务搜索与详情接口', () => {
+  it('解析 service-detail 和 search 响应，识别 restrict_inschool 和 extra_url', () => {
+    const body = JSON.stringify({
+      e: 0, m: '操作成功',
+      d: {
+        info: {
+          id: 30187, name: '奖学金申请', cate_name: '奖助勤贷', service_depart_name: '学生工作部',
+          url: '', extra_url: { pc_url: 'https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp' },
+          restrict_inschool: 1, intro: '本科生奖学金申请与查询',
         },
-      ],
+      },
     });
-    expect(apps).toHaveLength(3);
-    expect(apps.find((a) => a.id === '5001')).toMatchObject({ name: '体测成绩查询', category: '体育健康', department: '体育教学部' });
-    expect(filterEhallApps(apps, { keyword: '奖学金 学工' }).map((a) => a.name)).toEqual(['本科生奖学金申请']);
-    expect(filterEhallApps(apps, { category: '体育' }).map((a) => a.name)).toEqual(['体测成绩查询']);
+    expect(parseEhallAppsResponse(body)).toEqual([{
+      id: '30187', name: '奖学金申请', category: '奖助勤贷', department: '学生工作部',
+      url: 'https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp', description: '本科生奖学金申请与查询', inschoolOnly: true,
+    }]);
+  });
+
+  it('未登录 ehall 时自动走 CAS 单点登录再搜索，并对缺少链接的结果自动补查详情', async () => {
+    let authed = false;
+    const calls: string[] = [];
+    const reader = {
+      async getText(url: string) {
+        calls.push(url);
+        if (url.includes('/fudan_rh/frontend/cas/index')) {
+          authed = true;
+          return { url: 'https://ehall.fudan.edu.cn/', status: 200, text: '<html>ok</html>' };
+        }
+        if (!authed) return { url: 'https://ehall.fudan.edu.cn/login', status: 200, text: '<html>login</html>' };
+        if (url.includes('/default/search')) {
+          return {
+            url, status: 200,
+            text: JSON.stringify({ e: 0, m: 'ok', d: { list: [{ id: 30187, name: '奖学金申请', cate_name: '奖助勤贷' }] } }),
+          };
+        }
+        if (url.includes('/service-detail')) {
+          return {
+            url, status: 200,
+            text: JSON.stringify({
+              e: 0, m: 'ok',
+              d: { info: { id: 30187, name: '奖学金申请', url: 'https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp', service_depart_name: '学生工作部' } },
+            }),
+          };
+        }
+        return { url, status: 404, text: '' };
+      },
+    };
+    const r = await searchEhallApps(reader, { keyword: '奖学金' });
+    expect(r).toEqual({
+      total: 1,
+      apps: [{
+        id: '30187', name: '奖学金申请', category: '奖助勤贷', department: '学生工作部',
+        url: 'https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp',
+      }],
+    });
+    expect(calls.some((u) => u.includes('/fudan_rh/frontend/cas/index'))).toBe(true);
+    expect(calls.some((u) => u.includes('app_id=30187'))).toBe(true);
+
+    const one = await readEhallDetail(reader, '30187');
+    expect(one?.url).toBe('https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp');
+    expect(filterEhallApps(r.apps, { keyword: '奖学金 学生工作部' })).toHaveLength(1);
   });
 });

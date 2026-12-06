@@ -3670,75 +3670,129 @@ var COMMUNITY_OPS = [
 import { z as z5 } from "zod";
 
 // src/services/ehall.ts
-import { load as load6 } from "cheerio";
 var EHALL_HOME = "https://ehall.fudan.edu.cn/";
-var NAV_JUNK = /^(首页|登录|退出|注销|帮助|更多|返回|全部|上一页|下一页|查看详情|个人中心|消息中心|待办|我的收藏|english|中文)$/i;
-var BAD_PATH = /(?:\/login|\/logout|\.(?:css|js|png|jpe?g|gif|svg|ico|woff2?))(?:\?|$)/i;
+var EHALL_SSO = "https://ehall.fudan.edu.cn/fudan_rh/frontend/cas/index?redirect=https://ehall.fudan.edu.cn&channel=90001";
+var EHALL_SEARCH = "https://ehall.fudan.edu.cn/appmarket/frontend/default/search";
+var EHALL_DETAIL = "https://ehall.fudan.edu.cn/fudan/frontend/app-market/service-detail";
+var EHALL_APPS_FALLBACK = [
+  "https://ehall.fudan.edu.cn/appmarket/frontend/default/getApp?terminal_url=true",
+  "https://ehall.fudan.edu.cn/plugins/frontend/default/apps"
+];
+var XHR_HEADERS = { Accept: "application/json", "X-Requested-With": "XMLHttpRequest" };
 var str2 = (v) => typeof v === "string" && v.trim() ? v.trim() : void 0;
-function resolveFudanUrl(raw, base) {
-  if (!raw || raw.startsWith("#") || /^javascript:/i.test(raw)) return void 0;
+var idStr = (v) => typeof v === "number" && Number.isFinite(v) ? String(v) : str2(v);
+function pickUrl(o) {
+  const extra = o.extra_url && typeof o.extra_url === "object" ? o.extra_url : {};
+  for (const raw of [o.url, extra.pc_url, extra.app_url, o.pc_url, o.app_url, o.service_url, o.link]) {
+    const s = str2(raw);
+    if (s && /^https?:\/\//i.test(s)) return s;
+  }
+  return void 0;
+}
+function normalizeEhallApp(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const o = raw;
+  const name = str2(o.name) ?? str2(o.title) ?? str2(o.app_name) ?? str2(o.service_name);
+  if (!name) return null;
+  const id = idStr(o.id) ?? idStr(o.app_id) ?? idStr(o.source_id);
+  const url = pickUrl(o);
+  if (!id && !url) return null;
+  const category = str2(o.cate_name) ?? str2(o.category_name) ?? str2(o.service_scene_name);
+  const department = str2(o.service_depart_name) ?? str2(o.depart_name) ?? str2(o.department_name);
+  const description = str2(o.intro) ?? str2(o.dsc) ?? str2(o.description);
+  const inschoolOnly = Number(o.restrict_inschool) === 1 ? true : void 0;
+  return {
+    ...id ? { id } : {},
+    name,
+    ...category ? { category } : {},
+    ...department ? { department } : {},
+    ...url ? { url } : {},
+    ...description ? { description } : {},
+    ...inschoolOnly ? { inschoolOnly } : {}
+  };
+}
+function parseEhallAppsResponse(body3) {
+  let json;
   try {
-    const u = new URL(raw, base);
-    if (!/^https?:$/.test(u.protocol)) return void 0;
-    if (!(u.hostname === "fudan.edu.cn" || u.hostname.endsWith(".fudan.edu.cn"))) return void 0;
-    if (BAD_PATH.test(u.pathname)) return void 0;
-    u.hash = "";
-    return u.href;
+    json = JSON.parse(body3);
   } catch {
-    return void 0;
+    return [];
+  }
+  if (json.e !== void 0 && Number(json.e) !== 0) return [];
+  const d = json.d;
+  const items = [];
+  const collect = (node, depth = 0) => {
+    if (!node || depth > 4) return;
+    if (Array.isArray(node)) {
+      for (const x of node) {
+        if (x && typeof x === "object" && !Array.isArray(x)) {
+          const app = normalizeEhallApp(x);
+          if (app) items.push(app);
+          else collect(x, depth + 1);
+        }
+      }
+      return;
+    }
+    if (typeof node === "object") {
+      const obj = node;
+      if (obj.info && typeof obj.info === "object") {
+        const app = normalizeEhallApp(obj.info);
+        if (app) {
+          items.push(app);
+          return;
+        }
+      }
+      for (const v of Object.values(obj)) collect(v, depth + 1);
+    }
+  };
+  collect(d);
+  const byKey = /* @__PURE__ */ new Map();
+  for (const app of items) {
+    const key = app.id ? `id:${app.id}` : `url:${app.url}`;
+    const prev = byKey.get(key);
+    if (!prev || !prev.url && app.url || !prev.department && app.department) byKey.set(key, app);
+  }
+  return [...byKey.values()];
+}
+var ehallReady = (u) => {
+  try {
+    const x = new URL(u);
+    return x.hostname === "ehall.fudan.edu.cn" && !x.pathname.includes("/cas/index") && !x.pathname.includes("/login");
+  } catch {
+    return false;
+  }
+};
+function isJsonOk(res) {
+  if (res.status !== 200) return false;
+  try {
+    const j = JSON.parse(res.text);
+    return j && typeof j === "object" && (j.e === void 0 || Number(j.e) === 0);
+  } catch {
+    return false;
   }
 }
-function appsFromJson(data, base, out, depth = 0) {
-  if (!data || depth > 5) return;
-  if (Array.isArray(data)) {
-    for (const item of data) {
-      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-      const o = item;
-      const name = str2(o.name) ?? str2(o.title) ?? str2(o.serviceName) ?? str2(o.appName) ?? str2(o.fwmc) ?? str2(o.displayName);
-      const id = str2(o.id) ?? str2(o.wid) ?? str2(o.appId) ?? str2(o.serviceId) ?? (typeof o.appId === "number" ? String(o.appId) : void 0);
-      const rawUrl = str2(o.url) ?? str2(o.serviceUrl) ?? str2(o.appUrl) ?? str2(o.fwdz) ?? str2(o.link) ?? str2(o.pcUrl) ?? str2(o.href) ?? (id && /^\d{4,}$/.test(id) ? `https://ehall.fudan.edu.cn/appShow?appId=${id}` : void 0);
-      const url = resolveFudanUrl(rawUrl, base);
-      if (name && url && name.length >= 2 && name.length <= 60 && !NAV_JUNK.test(name)) {
-        out.push({
-          ...id ? { id } : {},
-          name,
-          category: str2(o.category) ?? str2(o.categoryName) ?? str2(o.typeName) ?? str2(o.fwfl),
-          department: str2(o.department) ?? str2(o.departmentName) ?? str2(o.deptName) ?? str2(o.zgdw),
-          url,
-          description: str2(o.description) ?? str2(o.summary) ?? str2(o.fwjj)
-        });
-      } else {
-        appsFromJson(item, base, out, depth + 1);
-      }
-    }
+async function ensureEhallSession(reader) {
+  const r = await reader.getText(EHALL_SSO).catch(() => void 0);
+  if (r && ehallReady(r.url)) return;
+  if (reader.render) {
+    await reader.render(EHALL_SSO, (_html, url) => ehallReady(url));
     return;
   }
-  if (typeof data === "object") {
-    for (const v of Object.values(data)) appsFromJson(v, base, out, depth + 1);
-  }
+  throw new NeedLoginError("jwfw", void 0, { url: EHALL_HOME });
 }
-function appsFromHtml(html, base, out) {
-  const $ = load6(html);
-  $("script, style, noscript").remove();
-  $("a[href]").each((_, el) => {
-    const a = $(el);
-    const url = resolveFudanUrl(a.attr("href"), base);
-    if (!url || url === base) return;
-    const name = (a.attr("title") || a.text()).replace(/\s+/g, " ").trim();
-    if (name.length < 2 || name.length > 40 || NAV_JUNK.test(name)) return;
-    out.push({ name, url });
-  });
-}
-function extractEhallApps(snapshot) {
-  const raw = [];
-  for (const res of snapshot.apiResponses ?? []) appsFromJson(res.data, snapshot.url, raw);
-  appsFromHtml(snapshot.html, snapshot.url, raw);
-  const byUrl = /* @__PURE__ */ new Map();
-  for (const app of raw) {
-    const prev = byUrl.get(app.url);
-    if (!prev || !prev.department && app.department || !prev.category && app.category) byUrl.set(app.url, app);
+async function ehallGet(reader, url) {
+  let r = await reader.getText(url, { headers: XHR_HEADERS });
+  if (!isJsonOk(r)) {
+    await ensureEhallSession(reader);
+    r = await reader.getText(url, { headers: XHR_HEADERS });
   }
-  return [...byUrl.values()].sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
+  return r;
+}
+async function readEhallDetail(reader, appId) {
+  const url = `${EHALL_DETAIL}?${new URLSearchParams({ app_id: appId, terminal_url: "true" })}`;
+  const r = await ehallGet(reader, url);
+  if (!isJsonOk(r)) return null;
+  return parseEhallAppsResponse(r.text)[0] ?? null;
 }
 function filterEhallApps(apps, opts = {}) {
   const words = (opts.keyword ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -3751,9 +3805,46 @@ function filterEhallApps(apps, opts = {}) {
     return words.every((w) => hay.includes(w));
   }).slice(0, limit);
 }
+async function searchEhallApps(reader, opts = {}) {
+  const kw = opts.keyword?.trim() ?? "";
+  const queryWord = kw.split(/\s+/)[0] ?? "";
+  const searchUrl = `${EHALL_SEARCH}?${new URLSearchParams({ keyword: queryWord, terminal_url: "true" })}`;
+  const r = await ehallGet(reader, searchUrl);
+  if (!isJsonOk(r)) {
+    throw new FduError("UPSTREAM", `ehall \u670D\u52A1\u641C\u7D22\u63A5\u53E3\u8FD4\u56DE\u5F02\u5E38\uFF08HTTP ${r.status}\uFF09\u3002`, "\u7A0D\u540E\u518D\u8BD5\uFF1B\u5982\u679C\u767B\u5F55\u8FC7\u671F\uFF0C\u8FD0\u884C `fdu login`\u3002");
+  }
+  let all = parseEhallAppsResponse(r.text);
+  if (!all.length && !queryWord) {
+    for (const fallback of EHALL_APPS_FALLBACK) {
+      const fr = await reader.getText(fallback, { headers: XHR_HEADERS }).catch(() => void 0);
+      if (fr && isJsonOk(fr)) {
+        all = parseEhallAppsResponse(fr.text);
+        if (all.length) break;
+      }
+    }
+  }
+  const filtered = filterEhallApps(all, {
+    // 服务端已按 queryWord 搜过，本地只在多词或传了 category 时再细筛
+    keyword: kw.includes(" ") ? kw : void 0,
+    category: opts.category,
+    limit: opts.limit ?? 30
+  });
+  const enriched = [];
+  let detailCalls = 0;
+  for (const app of filtered) {
+    if (!app.url && app.id && detailCalls < 5) {
+      detailCalls++;
+      const detail = await readEhallDetail(reader, app.id).catch(() => null);
+      enriched.push(detail ? { ...app, ...detail } : app);
+    } else {
+      enriched.push(app);
+    }
+  }
+  return { total: all.length, apps: enriched };
+}
 
 // src/services/page-read.ts
-import { load as load7 } from "cheerio";
+import { load as load6 } from "cheerio";
 var FUDAN_HOST = (h) => h === "fudan.edu.cn" || h.endsWith(".fudan.edu.cn");
 var CAMPUS_IP = (h) => /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
 var SECRET_KEY = /(?:^|_|-)(?:token|secret|password|passwd|cookie|session|ticket|csrf|auth)(?:$|_|-)/i;
@@ -3814,7 +3905,7 @@ function trimJson(v, depth = 0) {
 }
 function extractPage(snapshot, opts = {}) {
   const maxChars = opts.maxChars ?? 2e4;
-  const $ = load7(snapshot.html);
+  const $ = load6(snapshot.html);
   const title = cleanLine(snapshot.title || $("title").first().text() || $("h1").first().text() || "");
   $("script, style, noscript, svg, template").remove();
   const tables = [];
@@ -3887,25 +3978,25 @@ function extractPage(snapshot, opts = {}) {
 var EHALL_OPS = [
   op({
     name: "ehall.apps",
-    summary: "\u641C\u7D22\u590D\u65E6\u7F51\u4E0A\u529E\u4E8B\u670D\u52A1\u5927\u5385\uFF08ehall\uFF09\u7684\u670D\u52A1\u548C\u5E94\u7528\u5165\u53E3\uFF08\u540D\u79F0\u3001\u5206\u7C7B\u3001\u90E8\u95E8\u3001\u94FE\u63A5\uFF09\uFF1B\u590D\u7528\u590D\u65E6\u8D26\u53F7\u767B\u5F55\uFF0C\u53EA\u8BFB\u3002\u627E\u5230\u5165\u53E3\u540E\u53EF\u7528 `fdu ehall read --url <\u94FE\u63A5>` \u67E5\u770B\u5185\u5BB9\u3002",
+    summary: "\u641C\u7D22\u590D\u65E6\u7F51\u4E0A\u529E\u4E8B\u670D\u52A1\u5927\u5385\uFF08ehall\uFF09\u7684\u670D\u52A1\u548C\u5E94\u7528\u5165\u53E3\uFF08\u540D\u79F0\u3001\u5206\u7C7B\u3001\u90E8\u95E8\u3001\u5165\u53E3\u94FE\u63A5\u3001\u662F\u5426\u4EC5\u9650\u6821\u5185\u7F51\uFF09\uFF1B\u590D\u7528\u590D\u65E6\u8D26\u53F7\u767B\u5F55\uFF0C\u53EA\u8BFB\u3002\u627E\u5230\u5165\u53E3\u540E\u53EF\u7528 `fdu ehall read --url <\u94FE\u63A5>` \u67E5\u770B\u5185\u5BB9\u3002",
     login: "uis",
     effect: "read",
     params: {
-      keyword: z5.string().optional().describe("\u5173\u952E\u8BCD\uFF08\u591A\u4E2A\u8BCD\u7528\u7A7A\u683C\u5206\u5F00\uFF09\uFF0C\u5982\u300C\u5956\u5B66\u91D1\u300D\u300C\u4F53\u6D4B\u300D\u300C\u4F4F\u5BBF\u300D"),
+      keyword: z5.string().optional().describe("\u5173\u952E\u8BCD\uFF08\u591A\u4E2A\u8BCD\u7528\u7A7A\u683C\u5206\u5F00\uFF09\uFF0C\u5982\u300C\u5956\u5B66\u91D1\u300D\u300C\u9009\u8BFE\u300D\u300C\u4F4F\u5BBF\u300D"),
       category: z5.string().optional().describe("\u53EA\u770B\u67D0\u4E2A\u5206\u7C7B"),
+      appId: z5.string().regex(/^\d+$/).optional().describe("\u76F4\u63A5\u6309 app_id \u67E5\u5355\u4E2A\u670D\u52A1\u7684\u8BE6\u60C5\u548C\u5165\u53E3\u5730\u5740"),
       limit: int("\u6700\u591A\u8FD4\u56DE\u51E0\u6761\uFF0C\u9ED8\u8BA4 30", 1, 200)
     },
-    examples: ["fdu ehall apps --keyword \u4F53\u6D4B", "fdu ehall apps --keyword \u5956\u5B66\u91D1 --limit 10"],
+    examples: ["fdu ehall apps --keyword \u5956\u5B66\u91D1", "fdu ehall apps --keyword \u6210\u7EE9 --limit 10", "fdu ehall apps --app-id 30187"],
     async run(ctx, a) {
-      const snap = await ctx.session.inspectPage(EHALL_HOME, { waitMs: 3500, timeoutMs: 3e4, platform: "jwfw", maxApi: 20 });
-      const all = extractEhallApps(snap);
-      const apps = filterEhallApps(all, { keyword: a.keyword, category: a.category, limit: a.limit ?? 30 });
-      return {
-        url: snap.url,
-        total: all.length,
-        apps,
-        ...all.length === 0 ? { note: "\u6CA1\u6709\u4ECE ehall \u9996\u9875\u63D0\u53D6\u5230\u670D\u52A1\u5217\u8868\uFF1B\u53EF\u4EE5\u8FD0\u884C `fdu dev capture --url https://ehall.fudan.edu.cn` \u53CD\u9988\u9875\u9762\u7ED3\u6784\u3002" } : {}
-      };
+      const reader = ctx.session.reader("jwfw");
+      if (a.appId) {
+        const detail = await readEhallDetail(reader, a.appId);
+        if (!detail) throw new FduError("NOT_FOUND", `\u6CA1\u6709\u627E\u5230\u7F16\u53F7\u4E3A ${a.appId} \u7684 ehall \u670D\u52A1\u3002`);
+        return { url: EHALL_HOME, total: 1, apps: [detail] };
+      }
+      const { total, apps } = await searchEhallApps(reader, { keyword: a.keyword, category: a.category, limit: a.limit ?? 30 });
+      return { url: EHALL_HOME, total, apps };
     }
   }),
   op({
@@ -4533,10 +4624,10 @@ var ICOURSE_OPS = [
 import { z as z8 } from "zod";
 
 // src/services/academic.ts
-import { load as load9 } from "cheerio";
+import { load as load8 } from "cheerio";
 
 // src/services/timetable.ts
-import { load as load8 } from "cheerio";
+import { load as load7 } from "cheerio";
 
 // src/core/types.ts
 function shanghai(y, mo, d, h = 0, mi = 0) {
@@ -4573,7 +4664,7 @@ function parseSemesterPage(html) {
   }
   if (!Array.isArray(rows) || !rows.length) throw new TimetableFormatError();
   const semesters = rows.flatMap((r) => r && /^\d+$/.test(String(r.id)) && typeof r.name === "string" ? [{ id: String(r.id), name: r.name, startDate: typeof r.startDate === "string" ? r.startDate.slice(0, 10) : void 0 }] : []);
-  const $ = load8(html);
+  const $ = load7(html);
   const currentId = $("#allSemesters option[selected]").attr("value") ?? $("#allSemesters option").first().attr("value") ?? semesters[0]?.id;
   return { semesters, currentId };
 }
@@ -4640,7 +4731,7 @@ function parsePostgradTable(body3) {
 }
 var EXAM_DATE = /(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})/;
 function parseExamPage(html) {
-  const $ = load8(html);
+  const $ = load7(html);
   const exams = /* @__PURE__ */ new Map();
   $("tr").each((_i, tr) => {
     const cells = $(tr).find("td").map((_j, td) => $(td).text().replace(/\s+/g, " ").trim()).get().filter(Boolean);
@@ -4664,7 +4755,7 @@ var JW = "https://fdjwgl.fudan.edu.cn/student/for-std";
 var PROGRAM_PAGE = `${JW}/program-completion-preview`;
 var COURSE_SELECT_PAGE = `${JW}/course-select`;
 function extractTables(html) {
-  const $ = load9(html);
+  const $ = load8(html);
   const out = [];
   $("table").each((_i, table) => {
     const cell = (el) => $(el).text().replace(/\s+/g, " ").trim();
@@ -4817,7 +4908,7 @@ async function readSelectedCourses(reader, which = "current") {
   if (reader.render) {
     try {
       const html = await reader.render(COURSE_SELECT_PAGE, (h) => /选课|轮次/.test(h) && !/加载中/.test(h));
-      const text2 = load9(html)("body").text().replace(/\s+/g, " ").trim();
+      const text2 = load8(html)("body").text().replace(/\s+/g, " ").trim();
       const m = text2.match(/.{0,40}(?:轮次|选课时间|开放时间|第[一二三四]轮).{0,200}/);
       rounds = m?.[0];
     } catch {
@@ -4827,7 +4918,7 @@ async function readSelectedCourses(reader, which = "current") {
 }
 
 // src/services/grades.ts
-import { load as load10 } from "cheerio";
+import { load as load9 } from "cheerio";
 var JW2 = "https://fdjwgl.fudan.edu.cn/student/for-std";
 var num3 = (v) => typeof v === "number" ? v : typeof v === "string" && v.trim() && Number.isFinite(Number(v)) ? Number(v) : void 0;
 function parseGradeSheet(body3, semesterNames) {
@@ -4916,7 +5007,7 @@ async function readGrades(reader) {
 }
 async function readGpaRank(reader, studentId, studentNumber) {
   const index = await reader.getText(`${JW2}/grade/my-gpa/search-index/${studentId}`);
-  const $ = load10(index.text);
+  const $ = load9(index.text);
   const grade = $('input[name="grade"]').attr("value");
   const dept2 = $('input[name="departmentAssoc"]').attr("value");
   if (!grade || !dept2) return void 0;
@@ -4925,7 +5016,7 @@ async function readGpaRank(reader, studentId, studentNumber) {
 }
 
 // src/services/jw.ts
-import { load as load11 } from "cheerio";
+import { load as load10 } from "cheerio";
 async function readSemesters(reader) {
   for (let attempt = 0; ; attempt++) {
     const page = await reader.getText(UNDERGRAD_TABLE_URL);
@@ -5024,7 +5115,7 @@ async function readLessons(reader, opts) {
   return { semester: semester.name, keyword: opts.keyword, ...parseLessons(res.text) };
 }
 function htmlToText(html) {
-  const $ = load11(html);
+  const $ = load10(html);
   $("script, style, noscript, head, nav, header, footer").remove();
   $("tr").each((_, tr) => {
     const cells = $(tr).children("td, th").map((_i, c) => $(c).text().replace(/\s+/g, " ").trim()).get();

@@ -1,31 +1,31 @@
 import { z } from 'zod';
 import { ensureWebvpn } from '../core/auth';
 import { FduError } from '../core/errors';
-import { EHALL_HOME, extractEhallApps, filterEhallApps } from '../services/ehall';
+import { EHALL_HOME, readEhallDetail, searchEhallApps } from '../services/ehall';
 import { extractPage, isAllowedCampusUrl, resolveCampusUrl } from '../services/page-read';
 import { flag, int, op, type Op } from './shared';
 
 export const EHALL_OPS: Op[] = [
   op({
     name: 'ehall.apps',
-    summary: '搜索复旦网上办事服务大厅（ehall）的服务和应用入口（名称、分类、部门、链接）；复用复旦账号登录，只读。找到入口后可用 `fdu ehall read --url <链接>` 查看内容。',
+    summary: '搜索复旦网上办事服务大厅（ehall）的服务和应用入口（名称、分类、部门、入口链接、是否仅限校内网）；复用复旦账号登录，只读。找到入口后可用 `fdu ehall read --url <链接>` 查看内容。',
     login: 'uis', effect: 'read',
     params: {
-      keyword: z.string().optional().describe('关键词（多个词用空格分开），如「奖学金」「体测」「住宿」'),
+      keyword: z.string().optional().describe('关键词（多个词用空格分开），如「奖学金」「选课」「住宿」'),
       category: z.string().optional().describe('只看某个分类'),
+      appId: z.string().regex(/^\d+$/).optional().describe('直接按 app_id 查单个服务的详情和入口地址'),
       limit: int('最多返回几条，默认 30', 1, 200),
     },
-    examples: ['fdu ehall apps --keyword 体测', 'fdu ehall apps --keyword 奖学金 --limit 10'],
+    examples: ['fdu ehall apps --keyword 奖学金', 'fdu ehall apps --keyword 成绩 --limit 10', 'fdu ehall apps --app-id 30187'],
     async run(ctx, a) {
-      const snap = await ctx.session.inspectPage(EHALL_HOME, { waitMs: 3500, timeoutMs: 30_000, platform: 'jwfw', maxApi: 20 });
-      const all = extractEhallApps(snap);
-      const apps = filterEhallApps(all, { keyword: a.keyword, category: a.category, limit: a.limit ?? 30 });
-      return {
-        url: snap.url,
-        total: all.length,
-        apps,
-        ...(all.length === 0 ? { note: '没有从 ehall 首页提取到服务列表；可以运行 `fdu dev capture --url https://ehall.fudan.edu.cn` 反馈页面结构。' } : {}),
-      };
+      const reader = ctx.session.reader('jwfw');
+      if (a.appId) {
+        const detail = await readEhallDetail(reader, a.appId);
+        if (!detail) throw new FduError('NOT_FOUND', `没有找到编号为 ${a.appId} 的 ehall 服务。`);
+        return { url: EHALL_HOME, total: 1, apps: [detail] };
+      }
+      const { total, apps } = await searchEhallApps(reader, { keyword: a.keyword, category: a.category, limit: a.limit ?? 30 });
+      return { url: EHALL_HOME, total, apps };
     },
   }),
   op({

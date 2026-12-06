@@ -623,19 +623,21 @@ fdu bus schedule --holiday
 
 ### `fdu ehall apps`
 
-搜索复旦网上办事服务大厅（ehall）的服务和应用入口（名称、分类、部门、链接）；复用复旦账号登录，只读。找到入口后可用 `fdu ehall read --url <链接>` 查看内容。
+搜索复旦网上办事服务大厅（ehall）的服务和应用入口（名称、分类、部门、入口链接、是否仅限校内网）；复用复旦账号登录，只读。找到入口后可用 `fdu ehall read --url <链接>` 查看内容。
 
 登录：复旦账号 · 只读 · MCP：`ehall_apps`
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `--keyword` | string |  | 关键词（多个词用空格分开），如「奖学金」「体测」「住宿」 |
+| `--keyword` | string |  | 关键词（多个词用空格分开），如「奖学金」「选课」「住宿」 |
 | `--category` | string |  | 只看某个分类 |
+| `--app-id` | string |  | 直接按 app_id 查单个服务的详情和入口地址 |
 | `--limit` | integer |  | 最多返回几条，默认 30 |
 
 ```bash
-fdu ehall apps --keyword 体测
-fdu ehall apps --keyword 奖学金 --limit 10
+fdu ehall apps --keyword 奖学金
+fdu ehall apps --keyword 成绩 --limit 10
+fdu ehall apps --app-id 30187
 ```
 
 ### `fdu ehall read`
