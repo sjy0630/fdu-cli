@@ -386,17 +386,19 @@ var Session = class {
       storageState: await this.state(),
       proxy: proxyFromEnv(),
       userAgent: UA,
+      acceptDownloads: true,
       viewport: headless ? { width: 1280, height: 900 } : null
     });
     const apiResponses = [];
     const maxApi = opts.maxApi ?? 15;
     const pending = [];
+    const NOISE_API = /\/(?:site|app)\/log|\/home\/(?:site-options|config|get-links)|\/page\/(?:prod\/fetch|biz\/perm)\/|\/dict\/list|\/getRoleAppManual|\/homeauthpage|\/click-num|\/web-show(?:\?|$)/i;
     context.on("response", (res) => {
       if (apiResponses.length >= maxApi) return;
       const req = res.request();
       if (!["GET", "POST"].includes(req.method()) || !["xhr", "fetch"].includes(req.resourceType())) return;
       if (res.status() !== 200 || !/json/i.test(res.headers()["content-type"] ?? "")) return;
-      if (/\/(?:site|app)\/log(?:\?|$)/i.test(res.url())) return;
+      if (NOISE_API.test(res.url())) return;
       pending.push(res.text().then((text2) => {
         if (text2.length > 2e5 || apiResponses.length >= maxApi) return;
         try {
@@ -461,10 +463,12 @@ var Session = class {
       await waitSettled(opts.steps?.length ? Math.min(settleMs, 2e3) : settleMs, timeoutMs);
       if (isUisLoginUrl(page.url())) throw new NeedLoginError(opts.platform ?? "jwfw", void 0, { url });
       const executed = [];
+      const downloads = [];
       for (const step of opts.steps ?? []) {
-        await runPageStep(page, step);
+        const dl = await runPageStep(page, step, { resolveDownload: opts.resolveDownload, resolveUpload: opts.resolveUpload });
+        if (dl) downloads.push(dl);
         executed.push(
-          step.action === "click" ? `click:${step.text}` : step.action === "fill" ? `fill:${step.label}` : step.action === "select" ? `select:${step.label}=${step.value}` : `wait:${step.seconds ?? 2}s`
+          step.action === "click" ? `click:${step.text}` : step.action === "fill" ? `fill:${step.label}` : step.action === "select" ? `select:${step.label}=${step.value}` : step.action === "download" ? `download:${step.text}` : step.action === "upload" ? `upload:${step.label ?? "file"}` : `wait:${step.seconds ?? 2}s`
         );
         await sleep(350);
       }
@@ -514,7 +518,14 @@ var Session = class {
         }
       }
       debugTime(opts.steps?.length ? "\u9875\u9762\u4EA4\u4E92" : "\u53EA\u8BFB\u6253\u5F00\u9875\u9762", url, started);
-      return { url: finalUrl, title, html, apiResponses, ...executed.length ? { executed } : {} };
+      return {
+        url: finalUrl,
+        title,
+        html,
+        apiResponses,
+        ...executed.length ? { executed } : {},
+        ...downloads.length ? { downloads } : {}
+      };
     } finally {
       await context.close().catch(() => void 0);
       if (!headless) await browser.close().catch(() => void 0);
@@ -621,34 +632,67 @@ var Session = class {
     this.browser = void 0;
   }
 };
-async function runPageStep(page, step) {
+async function runPageStep(page, step, io = {}) {
   if (step.action === "wait") {
     await sleep(Math.min(Math.max(step.seconds ?? 2, 0.5), 10) * 1e3);
-    return;
+    return void 0;
   }
   const deadline = Date.now() + 5e3;
-  if (step.action === "click") {
+  const findClickable = async (text2) => {
     while (Date.now() < deadline) {
       const frames = [page.mainFrame(), ...page.frames().filter((f) => f !== page.mainFrame())];
       for (const frame of frames) {
         const candidates = [
-          frame.getByRole("tab", { name: step.text, exact: true }),
-          frame.getByRole("button", { name: step.text, exact: true }),
-          frame.getByRole("link", { name: step.text, exact: true }),
-          frame.getByText(step.text, { exact: true }),
-          frame.getByText(step.text)
+          frame.getByRole("tab", { name: text2, exact: true }),
+          frame.getByRole("button", { name: text2, exact: true }),
+          frame.getByRole("link", { name: text2, exact: true }),
+          frame.getByText(text2, { exact: true }),
+          frame.getByText(text2)
         ];
         for (const loc of candidates) {
           const first2 = loc.first();
-          if (await first2.isVisible().catch(() => false)) {
-            await first2.click({ timeout: 5e3 });
-            return;
+          if (await first2.isVisible().catch(() => false)) return first2;
+        }
+      }
+      await sleep(250);
+    }
+    throw new FduError("NOT_FOUND", `\u9875\u9762\u4E0A\u6CA1\u6709\u627E\u5230\u53EF\u70B9\u51FB\u7684\u300C${text2}\u300D\u3002`, "\u5148\u7528 `fdu ehall read --url <\u5730\u5740>` \u67E5\u770B\u9875\u9762\u4E0A\u7684 controls\uFF08\u6309\u94AE\u548C Tab \u540D\u79F0\uFF09\u3002");
+  };
+  if (step.action === "click") {
+    await (await findClickable(step.text)).click({ timeout: 5e3 });
+    return void 0;
+  }
+  if (step.action === "download") {
+    const target = await findClickable(step.text);
+    const dlPromise = page.waitForEvent("download", { timeout: 25e3 });
+    await target.click({ timeout: 5e3 });
+    const dl = await dlPromise;
+    const suggestedFilename = dl.suggestedFilename() || "download";
+    const savePath = io.resolveDownload ? io.resolveDownload(suggestedFilename, step.out) : suggestedFilename;
+    await dl.saveAs(savePath);
+    return { path: savePath, suggestedFilename };
+  }
+  if (step.action === "upload") {
+    const resolved = io.resolveUpload ? io.resolveUpload(step.file) : step.file;
+    while (Date.now() < deadline) {
+      const frames = [page.mainFrame(), ...page.frames().filter((f) => f !== page.mainFrame())];
+      for (const frame of frames) {
+        const candidates = step.label ? [
+          frame.getByLabel(step.label),
+          frame.locator(".el-form-item, .ant-form-item", { hasText: step.label }).locator('input[type="file"]'),
+          frame.locator('input[type="file"]')
+        ] : [frame.locator('input[type="file"]')];
+        for (const loc of candidates) {
+          const first2 = loc.first();
+          if (await first2.count().catch(() => 0) > 0) {
+            await first2.setInputFiles(resolved, { timeout: 5e3 });
+            return void 0;
           }
         }
       }
       await sleep(250);
     }
-    throw new FduError("NOT_FOUND", `\u9875\u9762\u4E0A\u6CA1\u6709\u627E\u5230\u53EF\u70B9\u51FB\u7684\u300C${step.text}\u300D\u3002`, "\u5148\u7528 `fdu ehall read --url <\u5730\u5740>` \u67E5\u770B\u9875\u9762\u4E0A\u7684 controls\uFF08\u6309\u94AE\u548C Tab \u540D\u79F0\uFF09\u3002");
+    throw new FduError("NOT_FOUND", `\u9875\u9762\u4E0A\u6CA1\u6709\u627E\u5230\u6587\u4EF6\u4E0A\u4F20\u63A7\u4EF6${step.label ? `\u300C${step.label}\u300D` : ""}\u3002`);
   }
   if (step.action === "fill") {
     while (Date.now() < deadline) {
@@ -663,7 +707,7 @@ async function runPageStep(page, step) {
           const first2 = loc.first();
           if (await first2.isVisible().catch(() => false)) {
             await first2.fill(step.value, { timeout: 5e3 });
-            return;
+            return void 0;
           }
         }
       }
@@ -680,7 +724,7 @@ async function runPageStep(page, step) {
           const tag = await native.evaluate((el) => el.tagName.toLowerCase()).catch(() => "");
           if (tag === "select") {
             await native.selectOption({ label: step.value }).catch(() => native.selectOption(step.value));
-            return;
+            return void 0;
           }
         }
         const trigger = frame.locator(".el-form-item, .ant-form-item", { hasText: step.label }).locator(".el-select, .ant-select, input").first();
@@ -690,12 +734,12 @@ async function runPageStep(page, step) {
           const opt = page.getByRole("option", { name: step.value }).first();
           if (await opt.isVisible().catch(() => false)) {
             await opt.click({ timeout: 5e3 });
-            return;
+            return void 0;
           }
           const fallback = page.getByText(step.value, { exact: true }).last();
           if (await fallback.isVisible().catch(() => false)) {
             await fallback.click({ timeout: 5e3 });
-            return;
+            return void 0;
           }
         }
       }
@@ -703,6 +747,7 @@ async function runPageStep(page, step) {
     }
     throw new FduError("NOT_FOUND", `\u9875\u9762\u4E0A\u6CA1\u6709\u627E\u5230\u4E0B\u62C9\u9879\u300C${step.label} = ${step.value}\u300D\u3002`);
   }
+  return void 0;
 }
 
 // src/core/store.ts
@@ -3822,6 +3867,7 @@ var COMMUNITY_OPS = [
 ];
 
 // src/ops/ehall.ts
+import { existsSync as existsSync4, mkdirSync as mkdirSync3 } from "node:fs";
 import { z as z5 } from "zod";
 
 // src/services/ehall.ts
@@ -4003,6 +4049,60 @@ async function searchEhallApps(reader, opts = {}) {
   }
   return { total: all.length, apps: enriched };
 }
+var EHALL_TASKS = "https://ehall.fudan.edu.cn/personal/frontend/task";
+var EHALL_NOTIFY = "https://ehall.fudan.edu.cn/personal/frontend/task/notify";
+function parseEhallTasksResponse(body3) {
+  let json;
+  try {
+    json = JSON.parse(body3);
+  } catch {
+    return [];
+  }
+  if (json.e !== void 0 && Number(json.e) !== 0) return [];
+  const out = [];
+  const walk = (node, depth = 0) => {
+    if (!node || depth > 4) return;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const o = item;
+        const title = plainText(o.title) ?? plainText(o.name) ?? plainText(o.subject) ?? plainText(o.task_name) ?? plainText(o.content);
+        if (title) {
+          const id = idStr(o.id) ?? idStr(o.task_id) ?? idStr(o.wid);
+          const status = str2(o.status_name) ?? str2(o.state_name) ?? str2(o.status) ?? str2(o.state);
+          const app = str2(o.app_name) ?? str2(o.source_name) ?? str2(o.service_name) ?? str2(o.category);
+          const time = str2(o.created_at) ?? str2(o.create_time) ?? str2(o.update_time) ?? str2(o.time) ?? str2(o.send_time);
+          const url = pickUrl(o);
+          out.push({
+            ...id ? { id } : {},
+            title,
+            ...status ? { status } : {},
+            ...app ? { app } : {},
+            ...time ? { time } : {},
+            ...url ? { url } : {}
+          });
+        } else {
+          walk(item, depth + 1);
+        }
+      }
+      return;
+    }
+    if (typeof node === "object") {
+      for (const v of Object.values(node)) walk(v, depth + 1);
+    }
+  };
+  walk(json.d);
+  return out;
+}
+async function readEhallTasks(reader) {
+  const tr = await ehallGet(reader, EHALL_TASKS);
+  if (!isJsonOk(tr)) throw new FduError("UPSTREAM", `ehall \u5F85\u529E\u63A5\u53E3\u8FD4\u56DE\u5F02\u5E38\uFF08HTTP ${tr.status}\uFF09\u3002`, "\u7A0D\u540E\u518D\u8BD5\uFF1B\u5982\u679C\u767B\u5F55\u8FC7\u671F\uFF0C\u8FD0\u884C `fdu login`\u3002");
+  const nr = await reader.getText(EHALL_NOTIFY, { headers: XHR_HEADERS }).catch(() => void 0);
+  return {
+    tasks: parseEhallTasksResponse(tr.text),
+    notifications: nr && isJsonOk(nr) ? parseEhallTasksResponse(nr.text) : []
+  };
+}
 
 // src/services/page-read.ts
 import { load as load6 } from "cheerio";
@@ -4176,6 +4276,8 @@ var StepSchema = z5.discriminatedUnion("action", [
   z5.object({ action: z5.literal("click"), text: z5.string().min(1).max(80) }),
   z5.object({ action: z5.literal("fill"), label: z5.string().min(1).max(80), value: z5.string().max(4e3) }),
   z5.object({ action: z5.literal("select"), label: z5.string().min(1).max(80), value: z5.string().min(1).max(200) }),
+  z5.object({ action: z5.literal("download"), text: z5.string().min(1).max(80), out: z5.string().max(260).optional() }),
+  z5.object({ action: z5.literal("upload"), label: z5.string().min(1).max(80).optional(), file: z5.string().min(1).max(400) }),
   z5.object({ action: z5.literal("wait"), seconds: z5.number().min(0.5).max(10).optional() })
 ]);
 function parseSteps(raw) {
@@ -4188,7 +4290,7 @@ function parseSteps(raw) {
   }
   const checked = z5.array(StepSchema).max(20).safeParse(parsed);
   if (!checked.success) {
-    throw new FduError("BAD_ARGS", `\u4EA4\u4E92\u6B65\u9AA4\u683C\u5F0F\u4E0D\u5BF9\uFF1A${checked.error.issues[0]?.message ?? "\u8BF7\u68C0\u67E5\u5B57\u6BB5"}`, '\u6BCF\u6B65\u652F\u6301 {"action":"click","text":"..."}\u3001{"action":"fill","label":"...","value":"..."}\u3001{"action":"select","label":"...","value":"..."}\u3001{"action":"wait","seconds":2}\u3002');
+    throw new FduError("BAD_ARGS", `\u4EA4\u4E92\u6B65\u9AA4\u683C\u5F0F\u4E0D\u5BF9\uFF1A${checked.error.issues[0]?.message ?? "\u8BF7\u68C0\u67E5\u5B57\u6BB5"}`, "\u6BCF\u6B65\u652F\u6301 click / fill / select / download / upload / wait\u3002");
   }
   return checked.data;
 }
@@ -4214,6 +4316,18 @@ var EHALL_OPS = [
       }
       const { total, apps } = await searchEhallApps(reader, { keyword: a.keyword, category: a.category, limit: a.limit ?? 30 });
       return { url: EHALL_HOME, total, apps };
+    }
+  }),
+  op({
+    name: "ehall.tasks",
+    summary: "\u590D\u65E6\u7F51\u4E0A\u529E\u4E8B\u670D\u52A1\u5927\u5385\uFF08ehall\uFF09\u4E2A\u4EBA\u4E2D\u5FC3\u7684\u5F85\u529E\u4E8B\u9879\u3001\u5BA1\u6279\u8FDB\u5EA6\u4E0E\u6D88\u606F\u901A\u77E5\uFF08\u53EA\u8BFB\uFF09\u3002",
+    login: "uis",
+    effect: "read",
+    sensitive: true,
+    params: {},
+    examples: ["fdu ehall tasks"],
+    async run(ctx) {
+      return readEhallTasks(ctx.session.reader("jwfw"));
     }
   }),
   op({
@@ -4252,14 +4366,15 @@ var EHALL_OPS = [
   }),
   op({
     name: "ehall.act",
-    summary: "\u5728\u590D\u65E6\u6821\u5185\u9875\u9762\uFF08*.fudan.edu.cn\uFF09\u6267\u884C\u771F\u5B9E\u4EA4\u4E92\u6216\u5199\u5165\u64CD\u4F5C\uFF08\u70B9\u51FB\u3001\u586B\u5199\u8868\u5355\u3001\u9009\u62E9\u4E0B\u62C9\u9879\uFF09\uFF1A\u652F\u6301\u76F4\u63A5\u6267\u884C\uFF0C\u4E5F\u652F\u6301 --handoff \u6253\u5F00\u53EF\u89C1\u6D4F\u89C8\u5668\u9884\u586B\u540E\u4EA4\u7531\u7528\u6237\u4EBA\u5DE5\u6838\u5BF9\u63D0\u4EA4\u3002AI \u8C03\u7528\u524D\u5FC5\u987B\u5148\u5411\u7528\u6237\u8BF4\u660E\u76EE\u6807\u9875\u9762\u548C\u6BCF\u4E00\u6B65\u64CD\u4F5C\uFF0C\u83B7\u5F97\u660E\u786E\u8BB8\u53EF\u540E\u518D\u8C03\u7528\u3002",
+    summary: "\u5728\u590D\u65E6\u6821\u5185\u9875\u9762\uFF08*.fudan.edu.cn\uFF09\u6267\u884C\u771F\u5B9E\u4EA4\u4E92\u6216\u5199\u5165\u64CD\u4F5C\uFF08\u70B9\u51FB\u3001\u586B\u5199\u8868\u5355\u3001\u9009\u62E9\u4E0B\u62C9\u9879\u3001\u4E0B\u8F7D\u8BC1\u660E\u6587\u4EF6\u3001\u4E0A\u4F20\u9644\u4EF6\uFF09\uFF1A\u652F\u6301\u76F4\u63A5\u6267\u884C\uFF0C\u4E5F\u652F\u6301 --handoff \u6253\u5F00\u53EF\u89C1\u6D4F\u89C8\u5668\u9884\u586B\u540E\u4EA4\u7531\u7528\u6237\u4EBA\u5DE5\u6838\u5BF9\u63D0\u4EA4\u3002AI \u8C03\u7528\u524D\u5FC5\u987B\u5148\u5411\u7528\u6237\u8BF4\u660E\u76EE\u6807\u9875\u9762\u548C\u6BCF\u4E00\u6B65\u64CD\u4F5C\uFF0C\u83B7\u5F97\u660E\u786E\u8BB8\u53EF\u540E\u518D\u8C03\u7528\u3002",
     login: "uis",
     effect: "remote-write",
     sensitive: true,
     cache: false,
     params: {
       url: z5.string().url().describe("\u590D\u65E6\u6821\u5185\u9875\u9762\u5730\u5740\uFF08\u4EC5\u5141\u8BB8 *.fudan.edu.cn\uFF0C\u6216\u52A0 --webvpn \u8BBF\u95EE 10.x.x.x\uFF09"),
-      steps: z5.preprocess((v) => typeof v === "string" || v === void 0 ? v : JSON.stringify(v), z5.string().optional()).describe('JSON \u6570\u7EC4\u683C\u5F0F\u7684\u4EA4\u4E92\u6B65\u9AA4\uFF1A[{"action":"click","text":"..."},{"action":"fill","label":"...","value":"..."},{"action":"select","label":"...","value":"..."},{"action":"wait","seconds":2}]'),
+      steps: z5.preprocess((v) => typeof v === "string" || v === void 0 ? v : JSON.stringify(v), z5.string().optional()).describe("JSON \u6570\u7EC4\u683C\u5F0F\u7684\u4EA4\u4E92\u6B65\u9AA4\uFF1A\u652F\u6301 click / fill / select / download / upload / wait"),
+      out: z5.string().optional().describe("download \u6B65\u9AA4\u9ED8\u8BA4\u4FDD\u5B58\u5230\u54EA\u4E2A\u76EE\u5F55\uFF08\u9ED8\u8BA4\u5F53\u524D\u76EE\u5F55\uFF0C\u4E0D\u8986\u76D6\u5DF2\u6709\u6587\u4EF6\uFF09"),
       handoff: flag("\u6253\u5F00\u53EF\u89C1\u6D4F\u89C8\u5668\u6267\u884C\u4E0A\u8FF0\u6B65\u9AA4\u540E\u505C\u4F4F\uFF0C\u7559\u7ED9\u4F60\u6838\u5BF9\u5E76\u624B\u52A8\u70B9\u6700\u7EC8\u63D0\u4EA4\uFF08\u5173\u6389\u7A97\u53E3\u540E\u7ED3\u675F\uFF09"),
       confirm: flag("\u547D\u4EE4\u884C\u91CC\u786E\u8BA4\u6267\u884C\u5199\u5165\u4EA4\u4E92\uFF08\u4E0D\u52A0 --handoff \u65F6\u9700\u8981\uFF1BMCP \u8C03\u7528\u524D\u7531 AI \u5148\u5F81\u5F97\u7528\u6237\u8BB8\u53EF\uFF09"),
       webvpn: flag("\u7ECF WebVPN \u8BBF\u95EE\uFF08\u6821\u5916\u8BBF\u95EE\u7EAF\u5185\u7F51\u6216 10.x.x.x \u5730\u5740\u65F6\u4F7F\u7528\uFF09"),
@@ -4267,7 +4382,7 @@ var EHALL_OPS = [
       maxChars: int("\u6B63\u6587\u6700\u591A\u8FD4\u56DE\u591A\u5C11\u5B57\uFF0C\u9ED8\u8BA4 20000", 1e3, 1e5)
     },
     examples: [
-      `fdu ehall act --url https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp --steps '[{"action":"click","text":"\u6211\u7684\u7533\u8BF7"}]' --confirm`,
+      `fdu ehall act --url https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp --steps '[{"action":"click","text":"\u6211\u7684\u7533\u8BF7"},{"action":"download","text":"\u7533\u8BF7\u8868\u6253\u5370"}]' --confirm`,
       "fdu ehall act --url https://workflow1.fudan.edu.cn/v2/site/appGroup?id=5 --handoff"
     ],
     async run(ctx, a) {
@@ -4275,6 +4390,12 @@ var EHALL_OPS = [
       const steps = parseSteps(a.steps);
       if (!a.handoff && !steps.length) {
         throw new FduError("BAD_ARGS", "\u6CA1\u6709\u63D0\u4F9B --steps\uFF0C\u4E5F\u6CA1\u6709\u52A0 --handoff\u3002", "\u4F20 --steps \u6267\u884C\u4EA4\u4E92\u6B65\u9AA4\uFF0C\u6216\u52A0 --handoff \u6253\u5F00\u53EF\u89C1\u6D4F\u89C8\u5668\u4EBA\u5DE5\u64CD\u4F5C\u3002");
+      }
+      for (const s of steps) {
+        if (s.action === "upload") {
+          const p = outPath(ctx, s.file, "");
+          if (!existsSync4(p)) throw new FduError("NOT_FOUND", `\u8981\u4E0A\u4F20\u7684\u6587\u4EF6\u4E0D\u5B58\u5728\uFF1A${p}`);
+        }
       }
       if (!ctx.mcp && !a.handoff && !a.confirm) {
         if (!ctx.prompt) {
@@ -4293,7 +4414,13 @@ ${steps.map((s, i) => `  ${i + 1}. ${JSON.stringify(s)}`).join("\n")}`);
         platform: "jwfw",
         steps,
         handoff: a.handoff,
-        onHandoff: ctx.log
+        onHandoff: ctx.log,
+        resolveDownload: (suggestedFilename, stepOut) => {
+          const dir = outPath(ctx, stepOut ?? a.out, ".");
+          mkdirSync3(dir, { recursive: true });
+          return safeTarget(dir, suggestedFilename);
+        },
+        resolveUpload: (file) => outPath(ctx, file, "")
       });
       if (!isAllowedCampusUrl(snap.url)) {
         throw new FduError("BAD_ARGS", "\u9875\u9762\u8DF3\u8F6C\u5230\u4E86\u590D\u65E6\u4EE5\u5916\u7684\u7F51\u7AD9\uFF0C\u5DF2\u505C\u6B62\u3002");
@@ -4301,6 +4428,7 @@ ${steps.map((s, i) => `  ${i + 1}. ${JSON.stringify(s)}`).join("\n")}`);
       return {
         ...extractPage(snap, { maxChars: a.maxChars ?? 2e4 }),
         executed: snap.executed ?? [],
+        ...snap.downloads?.length ? { downloads: snap.downloads } : {},
         handoff: Boolean(a.handoff)
       };
     }
@@ -4308,7 +4436,7 @@ ${steps.map((s, i) => `  ${i + 1}. ${JSON.stringify(s)}`).join("\n")}`);
 ];
 
 // src/ops/elearning.ts
-import { mkdirSync as mkdirSync3, writeFileSync as writeFileSync3 } from "node:fs";
+import { mkdirSync as mkdirSync4, writeFileSync as writeFileSync3 } from "node:fs";
 import { z as z6 } from "zod";
 
 // src/services/elearning.ts
@@ -4437,21 +4565,70 @@ var CanvasClient = class {
     }
   }
   async listAssignments(courseId) {
-    const raw = await this.get(`/courses/${courseId}/assignments`, { "include[]": ["submission"] });
+    const raw = await this.get(`/courses/${courseId}/assignments`, { "include[]": ["submission", "submission_comments"] });
     const [planner, modules] = await Promise.all([this.markedInPlanner(), this.markedInModules(courseId)]);
-    return raw.map((a) => ({
-      id: String(a.id),
-      courseId: String(a.course_id),
-      name: a.name,
-      description: a.description,
-      dueAt: a.due_at ?? void 0,
-      htmlUrl: a.html_url,
-      submissionTypes: a.submission_types,
-      submitted: !!a.submission && ["submitted", "graded", "pending_review"].includes(a.submission.workflow_state),
-      submittedAt: a.submission?.submitted_at,
-      updatedAt: a.updated_at,
-      markedDone: planner.has(String(a.id)) || modules.has(String(a.id)) || a.submission?.excused === true
-    }));
+    return raw.map((a) => {
+      const comments = (a.submission?.submission_comments ?? []).filter((c) => typeof c.comment === "string" && c.comment.trim()).map((c) => ({ author: c.author_name, comment: c.comment.trim(), createdAt: c.created_at }));
+      return {
+        id: String(a.id),
+        courseId: String(a.course_id),
+        name: a.name,
+        description: a.description,
+        dueAt: a.due_at ?? void 0,
+        htmlUrl: a.html_url,
+        submissionTypes: a.submission_types,
+        submitted: !!a.submission && ["submitted", "graded", "pending_review"].includes(a.submission.workflow_state),
+        submittedAt: a.submission?.submitted_at,
+        updatedAt: a.updated_at,
+        markedDone: planner.has(String(a.id)) || modules.has(String(a.id)) || a.submission?.excused === true,
+        ...typeof a.points_possible === "number" ? { pointsPossible: a.points_possible } : {},
+        ...typeof a.submission?.score === "number" ? { score: a.submission.score } : {},
+        ...a.submission?.grade ? { grade: a.submission.grade } : {},
+        ...comments.length ? { comments } : {}
+      };
+    });
+  }
+  /** 课程测验 / 小测（课程未开放测验栏目时返回空数组） */
+  async listQuizzes(courseId) {
+    try {
+      const raw = await this.get(`/courses/${courseId}/quizzes`);
+      return raw.map((q) => ({
+        id: String(q.id),
+        courseId,
+        title: q.title,
+        ...q.due_at ? { dueAt: q.due_at } : {},
+        ...q.lock_at ? { lockAt: q.lock_at } : {},
+        ...q.unlock_at ? { unlockAt: q.unlock_at } : {},
+        ...typeof q.points_possible === "number" ? { pointsPossible: q.points_possible } : {},
+        ...typeof q.question_count === "number" ? { questionCount: q.question_count } : {},
+        ...typeof q.time_limit === "number" ? { timeLimitMinutes: q.time_limit } : {},
+        htmlUrl: q.html_url
+      }));
+    } catch (error) {
+      if ([403, 404].includes(error.status ?? 0)) return [];
+      throw error;
+    }
+  }
+  /** 课程讨论区主题（课程未开放讨论区时返回空数组） */
+  async listDiscussions(courseId) {
+    try {
+      const raw = await this.get(`/courses/${courseId}/discussion_topics`);
+      return raw.map((d) => ({
+        id: String(d.id),
+        courseId,
+        title: d.title,
+        ...d.posted_at ? { postedAt: d.posted_at } : {},
+        ...d.assignment?.due_at ? { dueAt: d.assignment.due_at } : {},
+        ...d.message ? { message: d.message.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 600) } : {},
+        ...typeof d.discussion_subentry_count === "number" ? { replyCount: d.discussion_subentry_count } : {},
+        ...typeof d.unread_count === "number" ? { unreadCount: d.unread_count } : {},
+        ...d.pinned ? { pinned: true } : {},
+        htmlUrl: d.html_url
+      }));
+    } catch (error) {
+      if ([403, 404].includes(error.status ?? 0)) return [];
+      throw error;
+    }
   }
   /**
    * 课程文件。先读「文件」栏目；老师把「文件」栏目隐藏时（没有权限），改从「单元」里找文件条目。
@@ -4554,7 +4731,7 @@ var ELEARNING_OPS = [
   }),
   op({
     name: "elearning.assignments",
-    summary: "\u4F5C\u4E1A\u5217\u8868\uFF1A\u622A\u6B62\u65F6\u95F4\uFF08\u542B\u4E0A\u6D77\u65F6\u95F4\uFF09\u3001\u662F\u5426\u5DF2\u63D0\u4EA4\u3002\u4E0D\u4F20\u8BFE\u7A0B\u65F6\u5217\u51FA\u5168\u90E8\u8BFE\u7A0B\u3002",
+    summary: "\u4F5C\u4E1A\u5217\u8868\uFF1A\u622A\u6B62\u65F6\u95F4\uFF08\u542B\u4E0A\u6D77\u65F6\u95F4\uFF09\u3001\u662F\u5426\u5DF2\u63D0\u4EA4\u3001\u5F97\u5206/\u6EE1\u5206\u548C\u6559\u5E08\u8BC4\u8BED\u3002\u4E0D\u4F20\u8BFE\u7A0B\u65F6\u5217\u51FA\u5168\u90E8\u8BFE\u7A0B\u3002",
     login: "uis",
     effect: "read",
     params: { course: z6.string().optional().describe("\u8BFE\u7A0B id \u6216\u540D\u79F0\u5173\u952E\u8BCD"), pending: flag("\u53EA\u770B\u8FD8\u6CA1\u4EA4\u7684") },
@@ -4562,6 +4739,34 @@ var ELEARNING_OPS = [
     async run(ctx, a) {
       const list2 = await assignmentsOf(ctx, await resolveCourses(ctx, a.course));
       return a.pending ? list2.filter((x) => !x.done) : list2;
+    }
+  }),
+  op({
+    name: "elearning.quizzes",
+    summary: "\u8BFE\u7A0B\u6D4B\u9A8C / \u5C0F\u6D4B\u5217\u8868\uFF08\u6807\u9898\u3001\u622A\u6B62\u65F6\u95F4\u3001\u9898\u6570\u3001\u9650\u65F6\u3001\u6EE1\u5206\uFF09\u3002\u4E0D\u4F20\u8BFE\u7A0B\u65F6\u5217\u51FA\u5168\u90E8\u8BFE\u7A0B\u3002",
+    login: "uis",
+    effect: "read",
+    params: { course: z6.string().optional().describe("\u8BFE\u7A0B id \u6216\u540D\u79F0\u5173\u952E\u8BCD") },
+    examples: ["fdu elearning quizzes", "fdu elearning quizzes --course \u6570\u636E\u7ED3\u6784"],
+    async run(ctx, a) {
+      const client = elearning(ctx);
+      const courses = await resolveCourses(ctx, a.course);
+      const lists = await pool(courses, 4, async (c) => (await client.listQuizzes(c.id)).map((q) => ({ ...q, course: c.name, dueAtShanghai: shanghaiDate(q.dueAt) })));
+      return lists.flat().sort((x, y) => (x.dueAt ?? "9").localeCompare(y.dueAt ?? "9"));
+    }
+  }),
+  op({
+    name: "elearning.discussions",
+    summary: "\u8BFE\u7A0B\u8BA8\u8BBA\u533A\u4E3B\u9898\uFF08\u6807\u9898\u3001\u53D1\u5E16\u65F6\u95F4\u3001\u622A\u6B62\u65F6\u95F4\u3001\u56DE\u590D\u6570\u3001\u5185\u5BB9\u6458\u8981\uFF09\u3002\u4E0D\u4F20\u8BFE\u7A0B\u65F6\u5217\u51FA\u5168\u90E8\u8BFE\u7A0B\u3002",
+    login: "uis",
+    effect: "read",
+    params: { course: z6.string().optional().describe("\u8BFE\u7A0B id \u6216\u540D\u79F0\u5173\u952E\u8BCD"), limit: int("\u6700\u591A\u8FD4\u56DE\u51E0\u6761\uFF0C\u9ED8\u8BA4 30", 1, 200) },
+    examples: ["fdu elearning discussions --course \u6570\u636E\u7ED3\u6784"],
+    async run(ctx, a) {
+      const client = elearning(ctx);
+      const courses = await resolveCourses(ctx, a.course);
+      const lists = await pool(courses, 4, async (c) => (await client.listDiscussions(c.id)).map((d) => ({ ...d, course: c.name, postedAtShanghai: shanghaiDate(d.postedAt), dueAtShanghai: shanghaiDate(d.dueAt) })));
+      return lists.flat().sort((x, y) => (y.postedAt ?? "").localeCompare(x.postedAt ?? "")).slice(0, a.limit ?? 30);
     }
   }),
   op({
@@ -4615,7 +4820,7 @@ var ELEARNING_OPS = [
     async run(ctx, a) {
       const f = await elearning(ctx).downloadFile(a.file);
       const dir = outPath(ctx, a.out, ".");
-      mkdirSync3(dir, { recursive: true });
+      mkdirSync4(dir, { recursive: true });
       const target = safeTarget(dir, f.name);
       writeFileSync3(target, f.data, { flag: "wx" });
       return { path: target, bytes: f.data.byteLength, contentType: f.contentType };
@@ -5665,7 +5870,7 @@ var JW_OPS = [
 ];
 
 // src/ops/overview.ts
-import { mkdirSync as mkdirSync4, writeFileSync as writeFileSync4 } from "node:fs";
+import { mkdirSync as mkdirSync5, writeFileSync as writeFileSync4 } from "node:fs";
 import { basename as basename2, dirname as dirname3 } from "node:path";
 import { z as z9 } from "zod";
 
@@ -5894,7 +6099,7 @@ var OVERVIEW_OPS = [
       });
       if (!events.length && firstError) throw firstError;
       const target = outPath(ctx, a.out, "fudan.ics");
-      mkdirSync4(dirname3(target), { recursive: true });
+      mkdirSync5(dirname3(target), { recursive: true });
       const path = a.overwrite && !ctx.mcp ? target : safeTarget(dirname3(target), basename2(target));
       writeFileSync4(path, buildIcs(events, { name: semester ? `\u590D\u65E6\u8BFE\u8868 ${semester}` : "\u590D\u65E6\u8BFE\u8868", now: ctx.now() }), { mode: 420 });
       return { path, events: counts, skippedHolidays: skipped, ...Object.keys(errors).length ? { errors } : {} };
@@ -5998,7 +6203,7 @@ function describeOp(op2) {
 }
 
 // src/mcp.ts
-var VERSION = true ? "0.3.2" : "0.0.0-dev";
+var VERSION = true ? "0.4.0" : "0.0.0-dev";
 var LOGIN_NOTE = {
   uis: "\u9700\u8981\u590D\u65E6\u8D26\u53F7\u767B\u5F55\uFF08\u6CA1\u767B\u5F55\u65F6\u8FD4\u56DE NEED_LOGIN\uFF0C\u8BF7\u7528\u6237\u5728\u7EC8\u7AEF\u8FD0\u884C `fdu login`\uFF0C\u6216\u8C03\u7528 auth_login\uFF09\u3002",
   hole: "\u9700\u8981\u6811\u6D1E\u8D26\u53F7\uFF08\u6CA1\u767B\u5F55\u65F6\u8FD4\u56DE NEED_HOLE_LOGIN\uFF0C\u8BF7\u7528\u6237\u5728\u7EC8\u7AEF\u8FD0\u884C `fdu hole login --email ...`\uFF09\u3002",
@@ -6184,7 +6389,7 @@ function helpOp(op2) {
 }
 
 // src/cli.ts
-var VERSION2 = true ? "0.3.2" : "0.0.0-dev";
+var VERSION2 = true ? "0.4.0" : "0.0.0-dev";
 var ALIASES = {
   login: "auth.login",
   logout: "auth.logout",

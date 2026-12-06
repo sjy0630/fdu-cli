@@ -129,7 +129,7 @@ fdu doctor
 
 ### `fdu elearning assignments`
 
-作业列表：截止时间（含上海时间）、是否已提交。不传课程时列出全部课程。
+作业列表：截止时间（含上海时间）、是否已提交、得分/满分和教师评语。不传课程时列出全部课程。
 
 登录：复旦账号 · 只读 · MCP：`elearning_assignments`
 
@@ -141,6 +141,36 @@ fdu doctor
 ```bash
 fdu elearning assignments --course 数据结构
 fdu elearning assignments --pending
+```
+
+### `fdu elearning quizzes`
+
+课程测验 / 小测列表（标题、截止时间、题数、限时、满分）。不传课程时列出全部课程。
+
+登录：复旦账号 · 只读 · MCP：`elearning_quizzes`
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `--course` | string |  | 课程 id 或名称关键词 |
+
+```bash
+fdu elearning quizzes
+fdu elearning quizzes --course 数据结构
+```
+
+### `fdu elearning discussions`
+
+课程讨论区主题（标题、发帖时间、截止时间、回复数、内容摘要）。不传课程时列出全部课程。
+
+登录：复旦账号 · 只读 · MCP：`elearning_discussions`
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `--course` | string |  | 课程 id 或名称关键词 |
+| `--limit` | integer |  | 最多返回几条，默认 30 |
+
+```bash
+fdu elearning discussions --course 数据结构
 ```
 
 ### `fdu elearning todo`
@@ -640,6 +670,16 @@ fdu ehall apps --keyword 成绩 --limit 10
 fdu ehall apps --app-id 30187
 ```
 
+### `fdu ehall tasks`
+
+复旦网上办事服务大厅（ehall）个人中心的待办事项、审批进度与消息通知（只读）。
+
+登录：复旦账号 · 只读 · **隐私数据** · MCP：`ehall_tasks`
+
+```bash
+fdu ehall tasks
+```
+
 ### `fdu ehall read`
 
 通用只读页面读取：用复旦账号会话在无界面浏览器里打开任意复旦校内页面（*.fudan.edu.cn，或加 --webvpn 访问校园内网），可选用 --click 切换 Tab / 翻页，提取标题、正文、表格、可交互控件（controls）、站内链接以及脱敏后的 JSON 数据。只读，禁止点击提交/删除/支付类按钮。
@@ -661,14 +701,15 @@ fdu ehall read --url http://10.64.130.6/day.asp?b=H2 --webvpn
 
 ### `fdu ehall act`
 
-在复旦校内页面（*.fudan.edu.cn）执行真实交互或写入操作（点击、填写表单、选择下拉项）：支持直接执行，也支持 --handoff 打开可见浏览器预填后交由用户人工核对提交。AI 调用前必须先向用户说明目标页面和每一步操作，获得明确许可后再调用。
+在复旦校内页面（*.fudan.edu.cn）执行真实交互或写入操作（点击、填写表单、选择下拉项、下载证明文件、上传附件）：支持直接执行，也支持 --handoff 打开可见浏览器预填后交由用户人工核对提交。AI 调用前必须先向用户说明目标页面和每一步操作，获得明确许可后再调用。
 
 登录：复旦账号 · 会向学校系统写入（需用户许可） · **隐私数据** · MCP：`ehall_act`
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `--url` | string | 是 | 复旦校内页面地址（仅允许 *.fudan.edu.cn，或加 --webvpn 访问 10.x.x.x） |
-| `--steps` | string |  | JSON 数组格式的交互步骤：[{"action":"click","text":"..."},{"action":"fill","label":"...","value":"..."},{"action":"select","label":"...","value":"..."},{"action":"wait","seconds":2}] |
+| `--steps` | string |  | JSON 数组格式的交互步骤：支持 click / fill / select / download / upload / wait |
+| `--out` | string |  | download 步骤默认保存到哪个目录（默认当前目录，不覆盖已有文件） |
 | `--handoff` | boolean |  | 打开可见浏览器执行上述步骤后停住，留给你核对并手动点最终提交（关掉窗口后结束） |
 | `--confirm` | boolean |  | 命令行里确认执行写入交互（不加 --handoff 时需要；MCP 调用前由 AI 先征得用户许可） |
 | `--webvpn` | boolean |  | 经 WebVPN 访问（校外访问纯内网或 10.x.x.x 地址时使用） |
@@ -676,7 +717,7 @@ fdu ehall read --url http://10.64.130.6/day.asp?b=H2 --webvpn
 | `--max-chars` | integer |  | 正文最多返回多少字，默认 20000 |
 
 ```bash
-fdu ehall act --url https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp --steps '[{"action":"click","text":"我的申请"}]' --confirm
+fdu ehall act --url https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp --steps '[{"action":"click","text":"我的申请"},{"action":"download","text":"申请表打印"}]' --confirm
 fdu ehall act --url https://workflow1.fudan.edu.cn/v2/site/appGroup?id=5 --handoff
 ```
 

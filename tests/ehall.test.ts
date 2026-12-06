@@ -201,8 +201,37 @@ describe('交互安全护栏与 MCP 许可提示', () => {
     const c2 = new Client({ name: 't2', version: '0' });
     await c2.connect(rb);
     const { tools: t2 } = await c2.listTools();
-    expect(t2.map((t) => t.name).sort()).toEqual(['ehall_apps', 'ehall_read']);
+    expect(t2.map((t) => t.name).sort()).toEqual(['ehall_apps', 'ehall_read', 'ehall_tasks']);
     await c2.close();
     await session.close();
+  });
+
+  it('ehall.tasks 解析待办与通知；ehall.act 支持 download/upload 步骤并校验上传文件存在', async () => {
+    const { parseEhallTasksResponse, readEhallTasks } = await import('../src/services/ehall');
+    const { parseSteps } = await import('../src/ops/ehall');
+    const parsed = parseEhallTasksResponse(JSON.stringify({
+      e: 0, m: 'ok',
+      d: { list: [{ id: 1, title: '<p>奖学金审核进度</p>', status_name: '审核中', app_name: '奖学金申请', created_at: '2026-12-01', url: 'https://xgxt.fudan.edu.cn/a' }] },
+    }));
+    expect(parsed).toEqual([{
+      id: '1', title: '奖学金审核进度', status: '审核中', app: '奖学金申请', time: '2026-12-01', url: 'https://xgxt.fudan.edu.cn/a',
+    }]);
+
+    const res = await readEhallTasks({
+      async getText(url) {
+        if (url.includes('/task/notify')) return { url, status: 200, text: JSON.stringify({ e: 0, d: [{ title: '系统提醒' }] }) };
+        return { url, status: 200, text: JSON.stringify({ e: 0, d: { list: [{ title: '待审批流程' }] } }) };
+      },
+    });
+    expect(res.tasks.map((x) => x.title)).toEqual(['待审批流程']);
+    expect(res.notifications.map((x) => x.title)).toEqual(['系统提醒']);
+
+    expect(parseSteps(JSON.stringify([{ action: 'download', text: '申请表打印' }, { action: 'upload', label: '附件', file: 'a.pdf' }]))).toHaveLength(2);
+    const missing = await runOp(findOp('ehall.act')!, { cwd: '/tmp', now: () => Date.now() } as unknown as Ctx, {
+      url: 'https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp',
+      steps: JSON.stringify([{ action: 'upload', file: 'definitely-missing-file-12345.pdf' }]),
+      confirm: true,
+    });
+    expect(missing).toMatchObject({ ok: false, error: { code: 'NOT_FOUND', message: expect.stringContaining('不存在') } });
   });
 });

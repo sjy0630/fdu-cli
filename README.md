@@ -68,11 +68,11 @@ args = ["mcp"]
 | 服务 | 命令 | 内容 | 需要 |
 |---|---|---|---|
 | 汇总 | `fdu today`、`fdu week` | 当天 / 当周的课（按教学周和放假安排筛好）、要交的作业、考试 | 复旦账号 |
-| eLearning | `fdu elearning courses / assignments / announcements / files / download`、`fdu todo` | 课程、作业和截止时间、公告、课件列表和下载 | 复旦账号 |
+| eLearning | `fdu elearning courses / assignments / quizzes / discussions / announcements / files / download`、`fdu todo` | 课程、作业（含得分和教师评语）、测验、讨论区、公告、课件列表和下载 | 复旦账号 |
 | 教务系统 | `fdu jw timetable / exams / grades / gpa / program / selected / semesters / week` | 课表（含研究生）、考试、成绩绩点和排名、培养方案完成情况、选课结果、教学周 | 复旦账号 |
 | 选课参考 | `fdu jw lessons`、`fdu jw syllabus` | 全校开课查询（老师、时间地点、名额）；教学大纲（每周内容、考核方式和权重、教材、教学团队） | 复旦账号 |
 | 课程回放 | `fdu icourse search / lectures / transcript / terms` | iCourse 讲次和课堂文字稿（自动转写，带时间） | 复旦账号 |
-| 教室 | `fdu rooms day`、`fdu rooms free` | 各教学楼每间教室的座位、现在的状态、全天的课和临时借用、空闲时段 | 复旦账号 + `fdu rooms login` |
+| 教室 | `fdu rooms day`、`fdu rooms free` | 各教学楼每间教室的座位、现在的状态、全天的课和临时借用、空闲时段 | 复旦账号 |
 | 校园卡 | `fdu card balance / transactions` | 余额；消费记录和统计（总支出、日均、按商户和餐次） | 复旦账号 |
 | 图书馆 | `fdu library seats / search` | 各馆在馆人数；文献检索 | 不用 |
 | 图书馆借阅 | `fdu library loans / history` | 在借的书、应还日期、还剩几天、借阅历史 | 复旦账号 + `fdu library login` |
@@ -81,7 +81,7 @@ args = ["mcp"]
 | 食堂 | `fdu canteen crowd` | 各食堂现在的就餐人数和容量 | 复旦账号 |
 | 校车 | `fdu bus schedule` | 校区间校车时刻表（工作日 / 节假日） | 复旦账号 |
 | 宿舍 | `fdu dorm electricity` | 剩余电量 | 复旦账号 |
-| 网上办事 | `fdu ehall apps`、`fdu ehall read`、`fdu ehall act` | 搜索 ehall 服务大厅应用；读取任意复旦校内页面（支持 `--click` 切 Tab）；经用户许可后在页面执行填表/点击/提交（支持 `--handoff` 代填后人工核对） | 复旦账号 |
+| 网上办事 | `fdu ehall apps / tasks / read / act` | 搜索 ehall 应用与我的待办；读取任意复旦校内页面（`--click` 切 Tab）；经许可交互填表/下载/上传（`--handoff` 人工核对） | 复旦账号 |
 | 树洞、蛋壳课评 | `fdu hole search / read / latest`、`fdu danke search / reviews` | 树洞（旦挞茶楼）帖子；蛋壳课评（danke.fduhole.com）的课程评分和评价 | 树洞账号 |
 | 学生邮箱 | `fdu mail list / read` | 收件箱（只读，不改已读状态） | 客户端专用密码 |
 | 日历 | `fdu calendar export` | 课表、考试、作业截止导出成 .ics，导入苹果日历 / Outlook / Google 日历 | 复旦账号 |

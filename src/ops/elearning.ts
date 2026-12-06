@@ -32,12 +32,38 @@ export const ELEARNING_OPS: Op[] = [
     async run(ctx) { return elearning(ctx).listCourses(); },
   }),
   op({
-    name: 'elearning.assignments', summary: '作业列表：截止时间（含上海时间）、是否已提交。不传课程时列出全部课程。', login: 'uis', effect: 'read',
+    name: 'elearning.assignments', summary: '作业列表：截止时间（含上海时间）、是否已提交、得分/满分和教师评语。不传课程时列出全部课程。', login: 'uis', effect: 'read',
     params: { course: z.string().optional().describe('课程 id 或名称关键词'), pending: flag('只看还没交的') },
     examples: ['fdu elearning assignments --course 数据结构', 'fdu elearning assignments --pending'],
     async run(ctx, a) {
       const list = await assignmentsOf(ctx, await resolveCourses(ctx, a.course));
       return a.pending ? list.filter((x) => !x.done) : list;
+    },
+  }),
+  op({
+    name: 'elearning.quizzes', summary: '课程测验 / 小测列表（标题、截止时间、题数、限时、满分）。不传课程时列出全部课程。', login: 'uis', effect: 'read',
+    params: { course: z.string().optional().describe('课程 id 或名称关键词') },
+    examples: ['fdu elearning quizzes', 'fdu elearning quizzes --course 数据结构'],
+    async run(ctx, a) {
+      const client = elearning(ctx);
+      const courses = await resolveCourses(ctx, a.course);
+      const lists = await pool(courses, 4, async (c) => (await client.listQuizzes(c.id))
+        .map((q) => ({ ...q, course: c.name, dueAtShanghai: shanghaiDate(q.dueAt) })));
+      return lists.flat().sort((x, y) => (x.dueAt ?? '9').localeCompare(y.dueAt ?? '9'));
+    },
+  }),
+  op({
+    name: 'elearning.discussions', summary: '课程讨论区主题（标题、发帖时间、截止时间、回复数、内容摘要）。不传课程时列出全部课程。', login: 'uis', effect: 'read',
+    params: { course: z.string().optional().describe('课程 id 或名称关键词'), limit: int('最多返回几条，默认 30', 1, 200) },
+    examples: ['fdu elearning discussions --course 数据结构'],
+    async run(ctx, a) {
+      const client = elearning(ctx);
+      const courses = await resolveCourses(ctx, a.course);
+      const lists = await pool(courses, 4, async (c) => (await client.listDiscussions(c.id))
+        .map((d) => ({ ...d, course: c.name, postedAtShanghai: shanghaiDate(d.postedAt), dueAtShanghai: shanghaiDate(d.dueAt) })));
+      return lists.flat()
+        .sort((x, y) => (y.postedAt ?? '').localeCompare(x.postedAt ?? ''))
+        .slice(0, a.limit ?? 30);
     },
   }),
   op({

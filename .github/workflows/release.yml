@@ -23,6 +23,10 @@ jobs:
       - name: 版本号
         run: |
           version=$(node -p "require('./package.json').version")
+          plugin=$(node -p "require('./.claude-plugin/plugin.json').version")
+          if [ "$plugin" != "$version" ]; then
+            echo ".claude-plugin/plugin.json 的版本 $plugin 和 package.json 的版本 $version 不一致"; exit 1
+          fi
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "标签 $GITHUB_REF_NAME 和 package.json 的版本 $version 不一致"; exit 1
           fi

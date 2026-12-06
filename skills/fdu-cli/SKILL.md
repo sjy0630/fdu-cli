@@ -42,7 +42,7 @@ description: 查询复旦大学校园服务：eLearning 课程 / 作业 / DDL / 
 | 现在第几教学周 | `fdu jw week` |
 | 这周有什么 DDL | `fdu todo --days 7`（= `fdu elearning todo`） |
 | 把课表放进日历 | `fdu calendar export --out ~/Desktop/fudan.ics`，再让用户导入日历软件 |
-| 某门课的作业 | `fdu elearning assignments --course 数据结构` |
+| 某门课的作业、得分与评语 | `fdu elearning assignments --course 数据结构`（测验用 `fdu elearning quizzes`，讨论区用 `fdu elearning discussions`） |
 | 今天 / 这周的课 | `fdu jw timetable`，按 `weekday`（1 = 周一）和教学周 `weeks` 筛选 |
 | 考试安排 | `fdu jw exams` |
 | 成绩、绩点、排名 | `fdu jw grades`、`fdu jw gpa` |
@@ -62,7 +62,7 @@ description: 查询复旦大学校园服务：eLearning 课程 / 作业 / DDL / 
 | 去哪打球 / 场馆还有空吗 | `fdu venue free --venue "北区 羽毛球" --days 3`（只能看，预约要用户自己去 booking.fudan.edu.cn） |
 | 校园卡 / 电费 | `fdu card balance`、`fdu dorm electricity` |
 | 这个月吃饭花了多少 | `fdu card transactions --from 2026-11-01 --limit 0`（只要统计，不要明细） |
-| 查其他 ehall 网上办事或校内系统（如体测、奖助学金、住宿等没有专用命令的） | 先 `fdu ehall apps --keyword 体测` 找入口链接，再 `fdu ehall read --url <链接>` 只读查看页面正文、表格和只读接口数据（校内纯内网加 `--webvpn`） |
+| 查 ehall 待办、办事入口或交互办理（电子证明、奖助学金、体测等） | `fdu ehall tasks` 查待办；`fdu ehall apps --keyword 奖学金` 找入口；`fdu ehall read --url <链接> --click "我的申请"` 只读查看；需要填写/提交/下载/上传时**先征得用户许可**再用 `fdu ehall act`（优先 `--handoff`） |
 | 课程口碑 | `fdu danke search --keyword 数据结构` → `fdu danke reviews --id <course_group_id>` |
 | 树洞里怎么说 | `fdu hole search --keyword 食堂` → `fdu hole read --id <洞号>` |
 | 最近的邮件 | `fdu mail list --days 3`，正文 `fdu mail read --uid <uid>` |

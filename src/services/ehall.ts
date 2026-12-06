@@ -223,3 +223,67 @@ export async function searchEhallApps(reader: CampusReader, opts: { keyword?: st
   }
   return { total: all.length, apps: enriched };
 }
+
+export const EHALL_TASKS = 'https://ehall.fudan.edu.cn/personal/frontend/task';
+export const EHALL_NOTIFY = 'https://ehall.fudan.edu.cn/personal/frontend/task/notify';
+
+export interface EhallTask {
+  id?: string;
+  title: string;
+  status?: string;
+  app?: string;
+  time?: string;
+  url?: string;
+}
+
+/** 从 ehall 个人中心的 task / notify JSON 响应提取待办和消息条目 */
+export function parseEhallTasksResponse(body: string): EhallTask[] {
+  let json: { e?: unknown; d?: unknown };
+  try { json = JSON.parse(body); } catch { return []; }
+  if (json.e !== undefined && Number(json.e) !== 0) return [];
+  const out: EhallTask[] = [];
+  const walk = (node: unknown, depth = 0) => {
+    if (!node || depth > 4) return;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const o = item as Record<string, unknown>;
+        const title = plainText(o.title) ?? plainText(o.name) ?? plainText(o.subject) ?? plainText(o.task_name) ?? plainText(o.content);
+        if (title) {
+          const id = idStr(o.id) ?? idStr(o.task_id) ?? idStr(o.wid);
+          const status = str(o.status_name) ?? str(o.state_name) ?? str(o.status) ?? str(o.state);
+          const app = str(o.app_name) ?? str(o.source_name) ?? str(o.service_name) ?? str(o.category);
+          const time = str(o.created_at) ?? str(o.create_time) ?? str(o.update_time) ?? str(o.time) ?? str(o.send_time);
+          const url = pickUrl(o);
+          out.push({
+            ...(id ? { id } : {}),
+            title,
+            ...(status ? { status } : {}),
+            ...(app ? { app } : {}),
+            ...(time ? { time } : {}),
+            ...(url ? { url } : {}),
+          });
+        } else {
+          walk(item, depth + 1);
+        }
+      }
+      return;
+    }
+    if (typeof node === 'object') {
+      for (const v of Object.values(node as Record<string, unknown>)) walk(v, depth + 1);
+    }
+  };
+  walk(json.d);
+  return out;
+}
+
+/** 读取 ehall 个人中心的待办流程与通知消息 */
+export async function readEhallTasks(reader: CampusReader): Promise<{ tasks: EhallTask[]; notifications: EhallTask[] }> {
+  const tr = await ehallGet(reader, EHALL_TASKS);
+  if (!isJsonOk(tr)) throw new FduError('UPSTREAM', `ehall 待办接口返回异常（HTTP ${tr.status}）。`, '稍后再试；如果登录过期，运行 `fdu login`。');
+  const nr = await reader.getText(EHALL_NOTIFY, { headers: XHR_HEADERS }).catch(() => undefined);
+  return {
+    tasks: parseEhallTasksResponse(tr.text),
+    notifications: nr && isJsonOk(nr) ? parseEhallTasksResponse(nr.text) : [],
+  };
+}

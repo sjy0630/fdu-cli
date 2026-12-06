@@ -13,9 +13,18 @@ export type PageAction =
   | { action: 'click'; text: string }
   | { action: 'fill'; label: string; value: string }
   | { action: 'select'; label: string; value: string }
+  | { action: 'download'; text: string; out?: string }
+  | { action: 'upload'; label?: string; file: string }
   | { action: 'wait'; seconds?: number };
-/** 打开页面后的快照（正文 HTML + 页面自己拉到的 JSON 响应 + 已执行的交互步骤） */
-export interface PageSnapshot { url: string; title: string; html: string; apiResponses: { url: string; data: unknown }[]; executed?: string[] }
+/** 打开页面后的快照（正文 HTML + 业务 JSON 响应 + 已执行的交互步骤 + 下载的文件） */
+export interface PageSnapshot {
+  url: string;
+  title: string;
+  html: string;
+  apiResponses: { url: string; data: unknown }[];
+  executed?: string[];
+  downloads?: { path: string; suggestedFilename: string }[];
+}
 
 const STATE = 'state.json';
 const LOGIN_LOG = 'login.json';
@@ -332,6 +341,8 @@ export class Session {
       steps?: PageAction[];
       handoff?: boolean;
       onHandoff?: (msg: string) => void;
+      resolveDownload?: (suggestedFilename: string, stepOut?: string) => string;
+      resolveUpload?: (file: string) => string;
     } = {},
   ): Promise<PageSnapshot> {
     if (!this.hasState() && !this.fromBrowser) throw new NeedLoginError(opts.platform ?? 'jwfw', undefined, { url });
@@ -343,17 +354,20 @@ export class Session {
       storageState: await this.state(),
       proxy: proxyFromEnv(),
       userAgent: UA,
+      acceptDownloads: true,
       viewport: headless ? { width: 1280, height: 900 } : null,
     });
     const apiResponses: { url: string; data: unknown }[] = [];
     const maxApi = opts.maxApi ?? 15;
     const pending: Promise<void>[] = [];
+    /** 过滤低代码平台/门户的静态配置和埋点接口，把有限的上下文留给真正的业务数据 */
+    const NOISE_API = /\/(?:site|app)\/log|\/home\/(?:site-options|config|get-links)|\/page\/(?:prod\/fetch|biz\/perm)\/|\/dict\/list|\/getRoleAppManual|\/homeauthpage|\/click-num|\/web-show(?:\?|$)/i;
     context.on('response', (res) => {
       if (apiResponses.length >= maxApi) return;
       const req = res.request();
       if (!['GET', 'POST'].includes(req.method()) || !['xhr', 'fetch'].includes(req.resourceType())) return;
       if (res.status() !== 200 || !/json/i.test(res.headers()['content-type'] ?? '')) return;
-      if (/\/(?:site|app)\/log(?:\?|$)/i.test(res.url())) return;
+      if (NOISE_API.test(res.url())) return;
       pending.push(res.text().then((text) => {
         if (text.length > 200_000 || apiResponses.length >= maxApi) return;
         try {
@@ -414,13 +428,17 @@ export class Session {
       if (isUisLoginUrl(page.url())) throw new NeedLoginError(opts.platform ?? 'jwfw', undefined, { url });
 
       const executed: string[] = [];
+      const downloads: { path: string; suggestedFilename: string }[] = [];
       for (const step of opts.steps ?? []) {
-        await runPageStep(page, step);
+        const dl = await runPageStep(page, step, { resolveDownload: opts.resolveDownload, resolveUpload: opts.resolveUpload });
+        if (dl) downloads.push(dl);
         executed.push(
           step.action === 'click' ? `click:${step.text}`
             : step.action === 'fill' ? `fill:${step.label}`
               : step.action === 'select' ? `select:${step.label}=${step.value}`
-                : `wait:${step.seconds ?? 2}s`,
+                : step.action === 'download' ? `download:${step.text}`
+                  : step.action === 'upload' ? `upload:${step.label ?? 'file'}`
+                    : `wait:${step.seconds ?? 2}s`,
         );
         await sleep(350);
       }
@@ -465,7 +483,11 @@ export class Session {
         }
       }
       debugTime(opts.steps?.length ? '页面交互' : '只读打开页面', url, started);
-      return { url: finalUrl, title, html, apiResponses, ...(executed.length ? { executed } : {}) };
+      return {
+        url: finalUrl, title, html, apiResponses,
+        ...(executed.length ? { executed } : {}),
+        ...(downloads.length ? { downloads } : {}),
+      };
     } finally {
       await context.close().catch(() => undefined);
       if (!headless) await browser.close().catch(() => undefined);
@@ -575,34 +597,74 @@ export class Session {
 }
 
 /** 在页面（含同源 iframe）里执行单步交互：最多等 5 秒等前端异步渲染出目标控件，优先按语义角色 / 标签定位 */
-async function runPageStep(page: Page, step: PageAction): Promise<void> {
+async function runPageStep(
+  page: Page,
+  step: PageAction,
+  io: { resolveDownload?: (suggestedFilename: string, stepOut?: string) => string; resolveUpload?: (file: string) => string } = {},
+): Promise<{ path: string; suggestedFilename: string } | undefined> {
   if (step.action === 'wait') {
     await sleep(Math.min(Math.max(step.seconds ?? 2, 0.5), 10) * 1000);
-    return;
+    return undefined;
   }
   const deadline = Date.now() + 5_000;
-  if (step.action === 'click') {
+  const findClickable = async (text: string) => {
     while (Date.now() < deadline) {
       const frames = [page.mainFrame(), ...page.frames().filter((f) => f !== page.mainFrame())];
       for (const frame of frames) {
         const candidates = [
-          frame.getByRole('tab', { name: step.text, exact: true }),
-          frame.getByRole('button', { name: step.text, exact: true }),
-          frame.getByRole('link', { name: step.text, exact: true }),
-          frame.getByText(step.text, { exact: true }),
-          frame.getByText(step.text),
+          frame.getByRole('tab', { name: text, exact: true }),
+          frame.getByRole('button', { name: text, exact: true }),
+          frame.getByRole('link', { name: text, exact: true }),
+          frame.getByText(text, { exact: true }),
+          frame.getByText(text),
         ];
         for (const loc of candidates) {
           const first = loc.first();
-          if (await first.isVisible().catch(() => false)) {
-            await first.click({ timeout: 5_000 });
-            return;
+          if (await first.isVisible().catch(() => false)) return first;
+        }
+      }
+      await sleep(250);
+    }
+    throw new FduError('NOT_FOUND', `页面上没有找到可点击的「${text}」。`, '先用 `fdu ehall read --url <地址>` 查看页面上的 controls（按钮和 Tab 名称）。');
+  };
+
+  if (step.action === 'click') {
+    await (await findClickable(step.text)).click({ timeout: 5_000 });
+    return undefined;
+  }
+  if (step.action === 'download') {
+    const target = await findClickable(step.text);
+    const dlPromise = page.waitForEvent('download', { timeout: 25_000 });
+    await target.click({ timeout: 5_000 });
+    const dl = await dlPromise;
+    const suggestedFilename = dl.suggestedFilename() || 'download';
+    const savePath = io.resolveDownload ? io.resolveDownload(suggestedFilename, step.out) : suggestedFilename;
+    await dl.saveAs(savePath);
+    return { path: savePath, suggestedFilename };
+  }
+  if (step.action === 'upload') {
+    const resolved = io.resolveUpload ? io.resolveUpload(step.file) : step.file;
+    while (Date.now() < deadline) {
+      const frames = [page.mainFrame(), ...page.frames().filter((f) => f !== page.mainFrame())];
+      for (const frame of frames) {
+        const candidates = step.label
+          ? [
+              frame.getByLabel(step.label),
+              frame.locator('.el-form-item, .ant-form-item', { hasText: step.label }).locator('input[type="file"]'),
+              frame.locator('input[type="file"]'),
+            ]
+          : [frame.locator('input[type="file"]')];
+        for (const loc of candidates) {
+          const first = loc.first();
+          if ((await first.count().catch(() => 0)) > 0) {
+            await first.setInputFiles(resolved, { timeout: 5_000 });
+            return undefined;
           }
         }
       }
       await sleep(250);
     }
-    throw new FduError('NOT_FOUND', `页面上没有找到可点击的「${step.text}」。`, '先用 `fdu ehall read --url <地址>` 查看页面上的 controls（按钮和 Tab 名称）。');
+    throw new FduError('NOT_FOUND', `页面上没有找到文件上传控件${step.label ? `「${step.label}」` : ''}。`);
   }
   if (step.action === 'fill') {
     while (Date.now() < deadline) {
@@ -617,7 +679,7 @@ async function runPageStep(page: Page, step: PageAction): Promise<void> {
           const first = loc.first();
           if (await first.isVisible().catch(() => false)) {
             await first.fill(step.value, { timeout: 5_000 });
-            return;
+            return undefined;
           }
         }
       }
@@ -634,7 +696,7 @@ async function runPageStep(page: Page, step: PageAction): Promise<void> {
           const tag = await native.evaluate((el) => el.tagName.toLowerCase()).catch(() => '');
           if (tag === 'select') {
             await native.selectOption({ label: step.value }).catch(() => native.selectOption(step.value));
-            return;
+            return undefined;
           }
         }
         const trigger = frame.locator('.el-form-item, .ant-form-item', { hasText: step.label }).locator('.el-select, .ant-select, input').first();
@@ -642,13 +704,14 @@ async function runPageStep(page: Page, step: PageAction): Promise<void> {
           await trigger.click({ timeout: 5_000 });
           await sleep(300);
           const opt = page.getByRole('option', { name: step.value }).first();
-          if (await opt.isVisible().catch(() => false)) { await opt.click({ timeout: 5_000 }); return; }
+          if (await opt.isVisible().catch(() => false)) { await opt.click({ timeout: 5_000 }); return undefined; }
           const fallback = page.getByText(step.value, { exact: true }).last();
-          if (await fallback.isVisible().catch(() => false)) { await fallback.click({ timeout: 5_000 }); return; }
+          if (await fallback.isVisible().catch(() => false)) { await fallback.click({ timeout: 5_000 }); return undefined; }
         }
       }
       await sleep(250);
     }
     throw new FduError('NOT_FOUND', `页面上没有找到下拉项「${step.label} = ${step.value}」。`);
   }
+  return undefined;
 }

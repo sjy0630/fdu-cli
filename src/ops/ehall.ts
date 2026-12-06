@@ -1,15 +1,18 @@
+import { existsSync, mkdirSync } from 'node:fs';
 import { z } from 'zod';
 import { ensureWebvpn } from '../core/auth';
 import { FduError } from '../core/errors';
 import type { PageAction } from '../core/session';
-import { EHALL_HOME, readEhallDetail, searchEhallApps } from '../services/ehall';
+import { EHALL_HOME, readEhallDetail, readEhallTasks, searchEhallApps } from '../services/ehall';
 import { DANGEROUS_CLICK, extractPage, isAllowedCampusUrl, resolveCampusUrl } from '../services/page-read';
-import { flag, int, op, type Op } from './shared';
+import { flag, int, op, outPath, safeTarget, type Op } from './shared';
 
 const StepSchema: z.ZodType<PageAction> = z.discriminatedUnion('action', [
   z.object({ action: z.literal('click'), text: z.string().min(1).max(80) }),
   z.object({ action: z.literal('fill'), label: z.string().min(1).max(80), value: z.string().max(4000) }),
   z.object({ action: z.literal('select'), label: z.string().min(1).max(80), value: z.string().min(1).max(200) }),
+  z.object({ action: z.literal('download'), text: z.string().min(1).max(80), out: z.string().max(260).optional() }),
+  z.object({ action: z.literal('upload'), label: z.string().min(1).max(80).optional(), file: z.string().min(1).max(400) }),
   z.object({ action: z.literal('wait'), seconds: z.number().min(0.5).max(10).optional() }),
 ]);
 
@@ -21,7 +24,7 @@ export function parseSteps(raw?: string): PageAction[] {
   }
   const checked = z.array(StepSchema).max(20).safeParse(parsed);
   if (!checked.success) {
-    throw new FduError('BAD_ARGS', `交互步骤格式不对：${checked.error.issues[0]?.message ?? '请检查字段'}`, '每步支持 {"action":"click","text":"..."}、{"action":"fill","label":"...","value":"..."}、{"action":"select","label":"...","value":"..."}、{"action":"wait","seconds":2}。');
+    throw new FduError('BAD_ARGS', `交互步骤格式不对：${checked.error.issues[0]?.message ?? '请检查字段'}`, '每步支持 click / fill / select / download / upload / wait。');
   }
   return checked.data;
 }
@@ -47,6 +50,15 @@ export const EHALL_OPS: Op[] = [
       }
       const { total, apps } = await searchEhallApps(reader, { keyword: a.keyword, category: a.category, limit: a.limit ?? 30 });
       return { url: EHALL_HOME, total, apps };
+    },
+  }),
+  op({
+    name: 'ehall.tasks',
+    summary: '复旦网上办事服务大厅（ehall）个人中心的待办事项、审批进度与消息通知（只读）。',
+    login: 'uis', effect: 'read', sensitive: true, params: {},
+    examples: ['fdu ehall tasks'],
+    async run(ctx) {
+      return readEhallTasks(ctx.session.reader('jwfw'));
     },
   }),
   op({
@@ -83,12 +95,13 @@ export const EHALL_OPS: Op[] = [
   }),
   op({
     name: 'ehall.act',
-    summary: '在复旦校内页面（*.fudan.edu.cn）执行真实交互或写入操作（点击、填写表单、选择下拉项）：支持直接执行，也支持 --handoff 打开可见浏览器预填后交由用户人工核对提交。AI 调用前必须先向用户说明目标页面和每一步操作，获得明确许可后再调用。',
+    summary: '在复旦校内页面（*.fudan.edu.cn）执行真实交互或写入操作（点击、填写表单、选择下拉项、下载证明文件、上传附件）：支持直接执行，也支持 --handoff 打开可见浏览器预填后交由用户人工核对提交。AI 调用前必须先向用户说明目标页面和每一步操作，获得明确许可后再调用。',
     login: 'uis', effect: 'remote-write', sensitive: true, cache: false,
     params: {
       url: z.string().url().describe('复旦校内页面地址（仅允许 *.fudan.edu.cn，或加 --webvpn 访问 10.x.x.x）'),
       steps: z.preprocess((v) => (typeof v === 'string' || v === undefined ? v : JSON.stringify(v)), z.string().optional())
-        .describe('JSON 数组格式的交互步骤：[{"action":"click","text":"..."},{"action":"fill","label":"...","value":"..."},{"action":"select","label":"...","value":"..."},{"action":"wait","seconds":2}]'),
+        .describe('JSON 数组格式的交互步骤：支持 click / fill / select / download / upload / wait'),
+      out: z.string().optional().describe('download 步骤默认保存到哪个目录（默认当前目录，不覆盖已有文件）'),
       handoff: flag('打开可见浏览器执行上述步骤后停住，留给你核对并手动点最终提交（关掉窗口后结束）'),
       confirm: flag('命令行里确认执行写入交互（不加 --handoff 时需要；MCP 调用前由 AI 先征得用户许可）'),
       webvpn: flag('经 WebVPN 访问（校外访问纯内网或 10.x.x.x 地址时使用）'),
@@ -96,7 +109,7 @@ export const EHALL_OPS: Op[] = [
       maxChars: int('正文最多返回多少字，默认 20000', 1000, 100_000),
     },
     examples: [
-      'fdu ehall act --url https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp --steps \'[{"action":"click","text":"我的申请"}]\' --confirm',
+      'fdu ehall act --url https://xgxt.fudan.edu.cn/xsfw/app/fudanjxjapp --steps \'[{"action":"click","text":"我的申请"},{"action":"download","text":"申请表打印"}]\' --confirm',
       'fdu ehall act --url https://workflow1.fudan.edu.cn/v2/site/appGroup?id=5 --handoff',
     ],
     async run(ctx, a) {
@@ -104,6 +117,13 @@ export const EHALL_OPS: Op[] = [
       const steps = parseSteps(a.steps);
       if (!a.handoff && !steps.length) {
         throw new FduError('BAD_ARGS', '没有提供 --steps，也没有加 --handoff。', '传 --steps 执行交互步骤，或加 --handoff 打开可见浏览器人工操作。');
+      }
+      // 提前校验 upload 文件存在且路径合法（MCP 里只能读当前目录下的文件）
+      for (const s of steps) {
+        if (s.action === 'upload') {
+          const p = outPath(ctx, s.file, '');
+          if (!existsSync(p)) throw new FduError('NOT_FOUND', `要上传的文件不存在：${p}`);
+        }
       }
       // 命令行直接执行写入交互时，要求 --confirm 或终端内人工确认（MCP 由客户端确认 + 工具说明要求 AI 先征得用户许可）
       if (!ctx.mcp && !a.handoff && !a.confirm) {
@@ -123,6 +143,12 @@ export const EHALL_OPS: Op[] = [
         steps,
         handoff: a.handoff,
         onHandoff: ctx.log,
+        resolveDownload: (suggestedFilename, stepOut) => {
+          const dir = outPath(ctx, stepOut ?? a.out, '.');
+          mkdirSync(dir, { recursive: true });
+          return safeTarget(dir, suggestedFilename);
+        },
+        resolveUpload: (file) => outPath(ctx, file, ''),
       });
       if (!isAllowedCampusUrl(snap.url)) {
         throw new FduError('BAD_ARGS', '页面跳转到了复旦以外的网站，已停止。');
@@ -130,6 +156,7 @@ export const EHALL_OPS: Op[] = [
       return {
         ...extractPage(snap, { maxChars: a.maxChars ?? 20_000 }),
         executed: snap.executed ?? [],
+        ...(snap.downloads?.length ? { downloads: snap.downloads } : {}),
         handoff: Boolean(a.handoff),
       };
     },

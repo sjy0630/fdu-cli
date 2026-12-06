@@ -1,5 +1,19 @@
 # 更新记录
 
+## 0.4.0 — 2026-12-06
+
+- 新增 `ehall` 网上办事与通用校内页面能力（复用复旦统一身份认证）：
+  - `fdu ehall apps`：直连 ehall 搜索与服务详情接口（自动走 CAS 单点登录），查询全校办事应用入口、部门与校内网限制；
+  - `fdu ehall tasks`：查询 ehall 个人中心的待办流程、审批进度与通知消息；
+  - `fdu ehall read`：通用只读打开任意 `*.fudan.edu.cn` 页面（支持 `--click` 切只读 Tab，自动提取正文、表格、可交互控件 `controls` 与脱敏业务 JSON，过滤框架噪音和令牌字段）；
+  - `fdu ehall act`：经用户许可后在复旦校内页面执行真实交互 / 写入（`click` / `fill` / `select` / `download` / `upload` / `wait`），支持 `--handoff` 打开可见浏览器预填后由用户手动提交；MCP 工具标记 `destructiveHint: true` 要求先获得许可，另支持 `fdu mcp --read-only` 屏蔽写入工具
+- eLearning 增强：
+  - `fdu elearning assignments` 新增作业满分、本人得分、等级与教师 / 助教评语；
+  - 新增 `fdu elearning quizzes`（课程测验 / 小测）与 `fdu elearning discussions`（课程讨论区主题）
+- 登录与诊断：空教室（`rooms`）支持复用复旦账号静默单点登录，无需每次手动 `rooms login`；`fdu status` 与 `fdu doctor` 新增图书馆借阅令牌状态检查
+- 邮箱与性能：`mail.read` 改为按 UID 直接拉取单封邮件，`mail.list` 先拉信封筛选再仅对命中的邮件拉前 64 KB 解析摘要，认证失败正确归类为 `NEED_MAIL_SETUP`
+- MCP 与工程化：`fdu mcp` 支持 `--only <服务组>` 按需精简开放工具、屏蔽 `calendar.export` 的 `overwrite`；修复全局布尔开关放在子命令前吞参数的 bug、消除 eLearning 双重重试、修复同进程写盘竞态、收紧 `redact()` 避免误伤 URL 路径；`src/ops.ts` 拆分为 `src/ops/` 模块，接入 `oxlint` 并修复生产依赖 `cross-spawn` 漏洞
+
 ## 0.3.2 — 2026-11-12
 
 - 修复：`fdu hole login`、`fdu mail setup`、`fdu auth import` 要输入密码或粘贴内容时，提示文字一闪就被清掉，看起来像卡住了（其实在等输入）。现在提示会留在屏幕上；输入仍然不显示

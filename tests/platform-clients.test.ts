@@ -80,4 +80,29 @@ describe('Canvas 真实客户端协议', () => {
     await c.listAssignments('2');
     expect(fetch.mock.calls.filter(([, url]) => String(url).includes('/planner/overrides'))).toHaveLength(1);
   });
+
+  it('作业返回得分、满分与教师评语；测验与讨论区正确解析并忽略 403', async () => {
+    const graded = {
+      ...assignment(10, 'graded'),
+      points_possible: 100,
+      submission: {
+        workflow_state: 'graded', score: 94, grade: 'A',
+        submission_comments: [{ author_name: '张老师', comment: '思路清晰', created_at: '2026-11-20T08:00:00Z' }],
+      },
+    };
+    const [row] = await client(withCompletion(vi.fn().mockResolvedValue(json([graded])))).listAssignments('1');
+    expect(row).toMatchObject({ pointsPossible: 100, score: 94, grade: 'A', comments: [{ author: '张老师', comment: '思路清晰', createdAt: '2026-11-20T08:00:00Z' }] });
+
+    const quizzes = await client(vi.fn().mockResolvedValue(json([
+      { id: 7, title: '期中小测', due_at: '2026-11-25T10:00:00Z', points_possible: 20, question_count: 10, time_limit: 30, html_url: 'https://elearning.fudan.edu.cn/courses/1/quizzes/7' },
+    ]))).listQuizzes('1');
+    expect(quizzes[0]).toMatchObject({ id: '7', title: '期中小测', pointsPossible: 20, questionCount: 10, timeLimitMinutes: 30 });
+    expect(await client(vi.fn().mockResolvedValue(json({}, {}, 403))).listQuizzes('1')).toEqual([]);
+
+    const discussions = await client(vi.fn().mockResolvedValue(json([
+      { id: 9, title: '第3周签到讨论', posted_at: '2026-11-21T01:00:00Z', message: '<p>请回复心得</p>', discussion_subentry_count: 12, unread_count: 2, pinned: true, html_url: 'https://elearning.fudan.edu.cn/courses/1/discussion_topics/9' },
+    ]))).listDiscussions('1');
+    expect(discussions[0]).toMatchObject({ id: '9', title: '第3周签到讨论', message: '请回复心得', replyCount: 12, unreadCount: 2, pinned: true });
+    expect(await client(vi.fn().mockResolvedValue(json({}, {}, 404))).listDiscussions('1')).toEqual([]);
+  });
 });

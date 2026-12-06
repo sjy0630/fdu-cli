@@ -30,6 +30,14 @@ export interface CanvasAssignment {
    * - 教师设置了免交（excused）。
    */
   markedDone?: boolean;
+  /** 满分 */
+  pointsPossible?: number;
+  /** 本人得分 */
+  score?: number;
+  /** 等级 / 成绩文本（如 A、95） */
+  grade?: string;
+  /** 教师 / 助教或本人提交评语 */
+  comments?: { author?: string; comment: string; createdAt?: string }[];
 }
 
 /** 作业在平台上是否算完成：有提交记录，或已标记完成 / 免交 */
@@ -43,6 +51,34 @@ export interface CanvasAnnouncement {
   title: string;
   message: string;
   postedAt: string;
+  htmlUrl: string;
+}
+
+/** 课程测验 / 小测 */
+export interface CanvasQuiz {
+  id: string;
+  courseId: string;
+  title: string;
+  dueAt?: string;
+  lockAt?: string;
+  unlockAt?: string;
+  pointsPossible?: number;
+  questionCount?: number;
+  timeLimitMinutes?: number;
+  htmlUrl: string;
+}
+
+/** 课程讨论区主题 */
+export interface CanvasDiscussion {
+  id: string;
+  courseId: string;
+  title: string;
+  postedAt?: string;
+  dueAt?: string;
+  message?: string;
+  replyCount?: number;
+  unreadCount?: number;
+  pinned?: boolean;
   htmlUrl: string;
 }
 
@@ -220,26 +256,92 @@ export class CanvasClient implements ElearningClient {
   }
 
   async listAssignments(courseId: string): Promise<CanvasAssignment[]> {
+    type RawComment = { author_name?: string; comment?: string; created_at?: string };
     type Raw = {
       id: number; course_id: number; name: string; description?: string; due_at?: string;
-      html_url: string; submission_types: string[]; updated_at?: string;
-      submission?: { workflow_state: string; submitted_at?: string; excused?: boolean };
+      html_url: string; submission_types: string[]; updated_at?: string; points_possible?: number | null;
+      submission?: {
+        workflow_state: string; submitted_at?: string; excused?: boolean;
+        score?: number | null; grade?: string | null; submission_comments?: RawComment[];
+      };
     };
-    const raw = await this.get<Raw[]>(`/courses/${courseId}/assignments`, { 'include[]': ['submission'] });
+    const raw = await this.get<Raw[]>(`/courses/${courseId}/assignments`, { 'include[]': ['submission', 'submission_comments'] });
     const [planner, modules] = await Promise.all([this.markedInPlanner(), this.markedInModules(courseId)]);
-    return raw.map((a) => ({
-      id: String(a.id),
-      courseId: String(a.course_id),
-      name: a.name,
-      description: a.description,
-      dueAt: a.due_at ?? undefined,
-      htmlUrl: a.html_url,
-      submissionTypes: a.submission_types,
-      submitted: !!a.submission && ['submitted', 'graded', 'pending_review'].includes(a.submission.workflow_state),
-      submittedAt: a.submission?.submitted_at,
-      updatedAt: a.updated_at,
-      markedDone: planner.has(String(a.id)) || modules.has(String(a.id)) || a.submission?.excused === true,
-    }));
+    return raw.map((a) => {
+      const comments = (a.submission?.submission_comments ?? [])
+        .filter((c) => typeof c.comment === 'string' && c.comment.trim())
+        .map((c) => ({ author: c.author_name, comment: c.comment!.trim(), createdAt: c.created_at }));
+      return {
+        id: String(a.id),
+        courseId: String(a.course_id),
+        name: a.name,
+        description: a.description,
+        dueAt: a.due_at ?? undefined,
+        htmlUrl: a.html_url,
+        submissionTypes: a.submission_types,
+        submitted: !!a.submission && ['submitted', 'graded', 'pending_review'].includes(a.submission.workflow_state),
+        submittedAt: a.submission?.submitted_at,
+        updatedAt: a.updated_at,
+        markedDone: planner.has(String(a.id)) || modules.has(String(a.id)) || a.submission?.excused === true,
+        ...(typeof a.points_possible === 'number' ? { pointsPossible: a.points_possible } : {}),
+        ...(typeof a.submission?.score === 'number' ? { score: a.submission.score } : {}),
+        ...(a.submission?.grade ? { grade: a.submission.grade } : {}),
+        ...(comments.length ? { comments } : {}),
+      };
+    });
+  }
+
+  /** 课程测验 / 小测（课程未开放测验栏目时返回空数组） */
+  async listQuizzes(courseId: string): Promise<CanvasQuiz[]> {
+    type Raw = {
+      id: number; title: string; due_at?: string | null; lock_at?: string | null; unlock_at?: string | null;
+      points_possible?: number | null; question_count?: number | null; time_limit?: number | null; html_url: string;
+    };
+    try {
+      const raw = await this.get<Raw[]>(`/courses/${courseId}/quizzes`);
+      return raw.map((q) => ({
+        id: String(q.id),
+        courseId,
+        title: q.title,
+        ...(q.due_at ? { dueAt: q.due_at } : {}),
+        ...(q.lock_at ? { lockAt: q.lock_at } : {}),
+        ...(q.unlock_at ? { unlockAt: q.unlock_at } : {}),
+        ...(typeof q.points_possible === 'number' ? { pointsPossible: q.points_possible } : {}),
+        ...(typeof q.question_count === 'number' ? { questionCount: q.question_count } : {}),
+        ...(typeof q.time_limit === 'number' ? { timeLimitMinutes: q.time_limit } : {}),
+        htmlUrl: q.html_url,
+      }));
+    } catch (error) {
+      if ([403, 404].includes((error as { status?: number }).status ?? 0)) return [];
+      throw error;
+    }
+  }
+
+  /** 课程讨论区主题（课程未开放讨论区时返回空数组） */
+  async listDiscussions(courseId: string): Promise<CanvasDiscussion[]> {
+    type Raw = {
+      id: number; title: string; posted_at?: string | null; message?: string | null;
+      discussion_subentry_count?: number; unread_count?: number; pinned?: boolean; html_url: string;
+      assignment?: { due_at?: string | null };
+    };
+    try {
+      const raw = await this.get<Raw[]>(`/courses/${courseId}/discussion_topics`);
+      return raw.map((d) => ({
+        id: String(d.id),
+        courseId,
+        title: d.title,
+        ...(d.posted_at ? { postedAt: d.posted_at } : {}),
+        ...(d.assignment?.due_at ? { dueAt: d.assignment.due_at } : {}),
+        ...(d.message ? { message: d.message.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 600) } : {}),
+        ...(typeof d.discussion_subentry_count === 'number' ? { replyCount: d.discussion_subentry_count } : {}),
+        ...(typeof d.unread_count === 'number' ? { unreadCount: d.unread_count } : {}),
+        ...(d.pinned ? { pinned: true } : {}),
+        htmlUrl: d.html_url,
+      }));
+    } catch (error) {
+      if ([403, 404].includes((error as { status?: number }).status ?? 0)) return [];
+      throw error;
+    }
   }
 
   /**
