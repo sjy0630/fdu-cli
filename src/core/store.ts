@@ -9,10 +9,10 @@ import { dirname, join } from 'node:path';
  * - mail.json：学生邮箱 IMAP 配置和客户端专用密码（明文，仅本用户可读）
  * 目录权限 700、文件权限 600。这些文件能代表你登录学校系统，不要同步到网盘或发给别人。
  */
-export function baseDir(): string {
-  if (process.env.FDU_HOME) return process.env.FDU_HOME;
-  if (process.platform === 'win32' && process.env.APPDATA) return join(process.env.APPDATA, 'fdu-cli');
-  return join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'fdu-cli');
+export function baseDir(env: NodeJS.ProcessEnv = process.env): string {
+  if (env.FDU_HOME) return env.FDU_HOME;
+  if (process.platform === 'win32' && env.APPDATA) return join(env.APPDATA, 'fdu-cli');
+  return join(env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'fdu-cli');
 }
 
 let tmpSeq = 0;

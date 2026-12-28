@@ -222,6 +222,9 @@ var Session = class {
   }
   /** 常驻的无界面浏览器页面：只认真浏览器请求的系统（WebVPN）在这里发请求 */
   bpage;
+  get storeDir() {
+    return this.store.dir;
+  }
   hasState() {
     return !!this.store.readJson(STATE);
   }
@@ -399,12 +402,22 @@ var Session = class {
       const deadline = Date.now() + opts.timeoutMs;
       let html = "";
       let onUisSince = 0;
+      let uisHandled = false;
       while (Date.now() < deadline) {
         await sleep(500);
         if (page.isClosed()) throw new FduError("NEED_LOGIN", "\u6D4F\u89C8\u5668\u7A97\u53E3\u88AB\u5173\u95ED\u4E86\uFF0C\u6CA1\u6709\u5B8C\u6210\u767B\u5F55\u3002", "\u91CD\u65B0\u8FD0\u884C `fdu login`\u3002");
         if (isUisLoginUrl(page.url())) {
           onUisSince ||= Date.now();
-          if (opts.headless && Date.now() - onUisSince > (opts.stuckOnUisMs ?? 6e3)) throw new NeedLoginError(opts.platform ?? "elearning", void 0, { url });
+          if (opts.onUisPage && !uisHandled) {
+            const acted = await opts.onUisPage(page).catch(() => false);
+            if (acted) {
+              uisHandled = true;
+              onUisSince = Date.now();
+              continue;
+            }
+          }
+          const stuckLimit = uisHandled ? Math.max(opts.stuckOnUisMs ?? 6e3, 12e3) : opts.stuckOnUisMs ?? 6e3;
+          if (opts.headless && Date.now() - onUisSince > stuckLimit) throw new NeedLoginError(opts.platform ?? "elearning", void 0, { url });
           continue;
         }
         onUisSince = 0;
@@ -874,10 +887,10 @@ async function runPageStep(page, step, io = {}) {
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-function baseDir() {
-  if (process.env.FDU_HOME) return process.env.FDU_HOME;
-  if (process.platform === "win32" && process.env.APPDATA) return join(process.env.APPDATA, "fdu-cli");
-  return join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "fdu-cli");
+function baseDir(env = process.env) {
+  if (env.FDU_HOME) return env.FDU_HOME;
+  if (process.platform === "win32" && env.APPDATA) return join(env.APPDATA, "fdu-cli");
+  return join(env.XDG_CONFIG_HOME || join(homedir(), ".config"), "fdu-cli");
 }
 var tmpSeq = 0;
 var Store = class {
@@ -997,9 +1010,78 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z as z11 } from "zod";
 
 // src/ops/auth.ts
-import { accessSync, constants as fsConstants, existsSync as existsSync3, mkdirSync as mkdirSync2, readFileSync as readFileSync2, statSync as statSync2, writeFileSync as writeFileSync2 } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync as existsSync4, mkdirSync as mkdirSync2, readFileSync as readFileSync3, statSync as statSync3, writeFileSync as writeFileSync2 } from "node:fs";
 import { basename, dirname as dirname2, resolve as resolve2 } from "node:path";
 import { z as z2 } from "zod";
+
+// src/core/env.ts
+import { existsSync as existsSync2, readFileSync as readFileSync2, statSync as statSync2 } from "node:fs";
+import { join as join2 } from "node:path";
+var WARNED_FILES = /* @__PURE__ */ new Set();
+function parseEnv(content) {
+  const out = {};
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const body3 = line.startsWith("export ") ? line.slice(7).trim() : line;
+    const eq = body3.indexOf("=");
+    if (eq <= 0) continue;
+    const key = body3.slice(0, eq).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    let val = body3.slice(eq + 1).trim();
+    if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
+      val = val.slice(1, -1).replace(/\\n/g, "\n").replace(/\\r/g, "\r").replace(/\\t/g, "	").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+    } else if (val.startsWith("'") && val.endsWith("'") && val.length >= 2) {
+      val = val.slice(1, -1);
+    } else {
+      const commentIdx = val.search(/\s+#/);
+      if (commentIdx >= 0) val = val.slice(0, commentIdx).trim();
+    }
+    out[key] = val;
+  }
+  return out;
+}
+function warnIfInsecure(file) {
+  if (process.platform === "win32" || WARNED_FILES.has(file)) return;
+  try {
+    const mode = statSync2(file).mode;
+    if (mode & 63) {
+      WARNED_FILES.add(file);
+      process.stderr.write(`fdu\uFF1A${file} \u5176\u4ED6\u7528\u6237\u4E5F\u80FD\u8BFB\u53D6\uFF0C\u5EFA\u8BAE\u6536\u7D27\u6743\u9650\uFF1Achmod 600 "${file}"
+`);
+    }
+  } catch {
+  }
+}
+function loadUisCredentials(opts = {}) {
+  const env = opts.env ?? process.env;
+  const directUser = env.FDU_UIS_USERNAME || env.FDU_USERNAME;
+  const directPass = env.FDU_UIS_PASSWORD || env.FDU_PASSWORD;
+  if (directUser && directPass) {
+    return { username: directUser, password: directPass, source: "env" };
+  }
+  const candidates = [];
+  if (env.FDU_ENV_FILE) candidates.push(env.FDU_ENV_FILE);
+  if (opts.storeDir) candidates.push(join2(opts.storeDir, ".env"));
+  candidates.push(join2(baseDir(env), ".env"));
+  if (opts.cwd) candidates.push(join2(opts.cwd, ".env"));
+  for (const file of candidates) {
+    if (!file || !existsSync2(file)) continue;
+    let parsed;
+    try {
+      parsed = parseEnv(readFileSync2(file, "utf8"));
+    } catch {
+      continue;
+    }
+    const username = directUser || parsed.FDU_UIS_USERNAME || parsed.FDU_USERNAME;
+    const password = directPass || parsed.FDU_UIS_PASSWORD || parsed.FDU_PASSWORD;
+    if (username && password) {
+      warnIfInsecure(file);
+      return { username, password, source: file };
+    }
+  }
+  return null;
+}
 
 // src/core/auth.ts
 var ELEARNING_SELF = `${PLATFORM_URLS.elearning.base}/api/v1/users/self`;
@@ -1079,17 +1161,46 @@ async function webvpnAlive(session, opts = {}) {
   session.webvpnAliveAt = alive ? Date.now() : void 0;
   return alive;
 }
+async function tryAutoFillUis(page, creds) {
+  const userInput = page.locator('#login-username, input[name="username"]').first();
+  const passInput = page.locator('#login-password, input[name="password"]').first();
+  const userVisible = await userInput.isVisible().catch(() => false);
+  const passVisible = await passInput.isVisible().catch(() => false);
+  if (!userVisible || !passVisible) return false;
+  await userInput.fill(creds.username);
+  await passInput.fill(creds.password);
+  await new Promise((r) => setTimeout(r, 150));
+  const submitBtn = page.locator('button.content_submit, button[type="submit"], button:has-text("\u767B\u5F55")').first();
+  const canClick = await submitBtn.isVisible().catch(() => false) && await submitBtn.isEnabled().catch(() => false);
+  if (canClick) await submitBtn.click();
+  else await passInput.press("Enter");
+  return true;
+}
+function uisAutoFiller(session) {
+  const creds = loadUisCredentials({ storeDir: session.storeDir, cwd: process.cwd() });
+  return creds ? (page) => tryAutoFillUis(page, creds) : void 0;
+}
 async function ensureWebvpn(session, opts = {}) {
   if (await webvpnAlive(session, { fresh: opts.headless === false })) return;
   const page = await session.browserPage(WEBVPN_HOME);
   await page.goto(WEBVPN_CAS, { waitUntil: "domcontentloaded", timeout: 3e4 }).catch(() => void 0);
+  const autoFill = uisAutoFiller(session);
   let onUisSince = 0;
+  let uisHandled = false;
   for (let i = 0; i < 40; i++) {
     const u = new URL(page.url());
     if (u.hostname === "webvpn.fudan.edu.cn" && !u.pathname.startsWith("/login")) break;
     if (isUisLoginUrl(page.url())) {
       onUisSince ||= Date.now();
-      if (Date.now() - onUisSince > 4e3) break;
+      if (autoFill && !uisHandled) {
+        const acted = await autoFill(page).catch(() => false);
+        if (acted) {
+          uisHandled = true;
+          onUisSince = Date.now();
+        }
+      }
+      const stuckLimit = uisHandled ? 12e3 : 4e3;
+      if (Date.now() - onUisSince > stuckLimit) break;
     } else onUisSince = 0;
     await new Promise((r) => setTimeout(r, 500));
   }
@@ -1105,28 +1216,38 @@ async function ensureWebvpn(session, opts = {}) {
   throw new FduError("NEED_LOGIN", `\u6CA1\u80FD\u5EFA\u7ACB WebVPN \u4F1A\u8BDD\uFF08\u68C0\u67E5\u65F6\u505C\u5728 ${check.detail}\uFF09\u3002`, "\u8FD0\u884C `fdu login --webvpn`\uFF0C\u5728\u6D4F\u89C8\u5668\u91CC\u5B8C\u6210\u767B\u5F55\uFF1B\u8FD8\u662F\u4E0D\u884C\u8BF7\u628A\u8FD9\u6761\u4FE1\u606F\u53D1\u7ED9\u5F00\u53D1\u8005\u3002", { op: "auth.login", args: { webvpn: true } });
 }
 async function login(session, opts = {}) {
+  const autoFill = uisAutoFiller(session);
   const existing = await elearningUser(session);
   let user = existing;
   if (!user) {
-    opts.onWaiting?.("\u5DF2\u6253\u5F00\u6D4F\u89C8\u5668\uFF0C\u8BF7\u5728\u5B66\u6821\u7684\u767B\u5F55\u9875\u9762\u91CC\u5B8C\u6210\u767B\u5F55\uFF08\u6700\u957F\u7B49\u5F85 5 \u5206\u949F\uFF09\u2026\u2026");
-    const startedAt = Date.now();
-    let fellBack = false;
-    await session.withPage(`${PLATFORM_URLS.elearning.base}/login/cas`, async (page) => {
-      if (new URL(page.url()).origin !== PLATFORM_URLS.elearning.base) return false;
-      if (!fellBack && Date.now() - startedAt > 8e3 && new URL(page.url()).pathname.startsWith("/login/cas")) {
-        fellBack = true;
-        await page.goto(`${PLATFORM_URLS.elearning.base}/login`).catch(() => void 0);
-        return false;
-      }
-      try {
-        const r = await page.request.get(ELEARNING_SELF, { headers: { Accept: "application/json" }, failOnStatusCode: false });
-        const data = r.ok() ? await r.json() : null;
-        return !!data?.id;
-      } catch {
-        return false;
-      }
-    }, { headless: false, timeoutMs: opts.timeoutMs ?? 3e5 });
-    user = await elearningUser(session);
+    const attemptElearning = async (headless, onUisPage) => {
+      const startedAt = Date.now();
+      let fellBack = false;
+      await session.withPage(`${PLATFORM_URLS.elearning.base}/login/cas`, async (page) => {
+        if (new URL(page.url()).origin !== PLATFORM_URLS.elearning.base) return false;
+        if (!fellBack && Date.now() - startedAt > 8e3 && new URL(page.url()).pathname.startsWith("/login/cas")) {
+          fellBack = true;
+          await page.goto(`${PLATFORM_URLS.elearning.base}/login`).catch(() => void 0);
+          return false;
+        }
+        try {
+          const r = await page.request.get(ELEARNING_SELF, { headers: { Accept: "application/json" }, failOnStatusCode: false });
+          const data = r.ok() ? await r.json() : null;
+          return !!data?.id;
+        } catch {
+          return false;
+        }
+      }, { headless, timeoutMs: headless ? Math.min(opts.timeoutMs ?? 3e5, 3e4) : opts.timeoutMs ?? 3e5, onUisPage });
+    };
+    if (autoFill) {
+      await attemptElearning(true, autoFill).catch(() => void 0);
+      user = await elearningUser(session);
+    }
+    if (!user) {
+      opts.onWaiting?.(autoFill ? "\u81EA\u52A8\u767B\u5F55\u672A\u5B8C\u6210\uFF0C\u5DF2\u6253\u5F00\u6D4F\u89C8\u5668\uFF0C\u8BF7\u5728\u5B66\u6821\u7684\u767B\u5F55\u9875\u9762\u91CC\u5B8C\u6210\u767B\u5F55\uFF08\u6700\u957F\u7B49\u5F85 5 \u5206\u949F\uFF09\u2026\u2026" : "\u5DF2\u6253\u5F00\u6D4F\u89C8\u5668\uFF0C\u8BF7\u5728\u5B66\u6821\u7684\u767B\u5F55\u9875\u9762\u91CC\u5B8C\u6210\u767B\u5F55\uFF08\u6700\u957F\u7B49\u5F85 5 \u5206\u949F\uFF09\u2026\u2026");
+      await attemptElearning(false);
+      user = await elearningUser(session);
+    }
     if (!user) throw new FduError("NEED_LOGIN", "\u6CA1\u6709\u5B8C\u6210\u767B\u5F55\u3002", "\u91CD\u65B0\u8FD0\u884C `fdu login`\uFF0C\u5728\u6D4F\u89C8\u5668\u91CC\u767B\u5F55\u540E\u7B49\u7A97\u53E3\u81EA\u52A8\u5173\u95ED\u3002");
   }
   let jwfw = await platformStatus(session, "jwfw");
@@ -1134,7 +1255,7 @@ async function login(session, opts = {}) {
     await session.withPage(JW_HOME, (page) => {
       const u = new URL(page.url());
       return u.hostname === "fdjwgl.fudan.edu.cn" && u.pathname.startsWith("/student/home");
-    }, { headless: true, timeoutMs: 25e3, platform: "jwfw" }).catch(() => void 0);
+    }, { headless: true, timeoutMs: 25e3, platform: "jwfw", onUisPage: autoFill }).catch(() => void 0);
     for (let i = 0; i < 3 && jwfw !== "ok"; i++) {
       jwfw = await platformStatus(session, "jwfw");
       if (jwfw !== "ok") await new Promise((r) => setTimeout(r, 1500));
@@ -1159,6 +1280,7 @@ async function login(session, opts = {}) {
   return { elearning: user, jwfw, webvpn };
 }
 async function loginAt(session, target, opts = {}) {
+  const autoFill = uisAutoFiller(session);
   const host = new URL(target.url).hostname;
   const done = target.done ?? ((u) => {
     try {
@@ -1173,7 +1295,7 @@ async function loginAt(session, target, opts = {}) {
   };
   let ok = false;
   const quiet = settled();
-  await session.withPage(target.url, (page) => ok = quiet(page), { headless: true, timeoutMs: 2e4 }).catch(() => void 0);
+  await session.withPage(target.url, (page) => ok = quiet(page), { headless: true, timeoutMs: 2e4, onUisPage: autoFill }).catch(() => void 0);
   if (!ok) {
     opts.onWaiting?.(`\u9700\u8981\u767B\u5F55\u6216\u4E8C\u6B21\u9A8C\u8BC1\uFF0C\u5DF2\u6253\u5F00\u6D4F\u89C8\u5668\uFF08${host}\uFF09\uFF1A\u8BF7\u6309\u9875\u9762\u63D0\u793A\u5B8C\u6210\uFF0C\u5B8C\u6210\u540E\u7A97\u53E3\u4F1A\u81EA\u52A8\u5173\u95ED\uFF08\u6700\u957F\u7B49\u5F85 ${Math.round((opts.timeoutMs ?? 18e4) / 1e3)} \u79D2\uFF09\u2026\u2026`);
     const visible = settled();
@@ -1424,8 +1546,8 @@ function createAutoLogin(findOp2) {
 }
 
 // src/ops/shared.ts
-import { existsSync as existsSync2 } from "node:fs";
-import { extname, isAbsolute, join as join2, relative, resolve } from "node:path";
+import { existsSync as existsSync3 } from "node:fs";
+import { extname, isAbsolute, join as join3, relative, resolve } from "node:path";
 import { z } from "zod";
 function op(o) {
   return o;
@@ -1465,8 +1587,8 @@ function safeTarget(dir, name) {
   if (/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(clean3)) clean3 = `_${clean3}`;
   const ext = extname(clean3);
   const stem = clean3.slice(0, clean3.length - ext.length);
-  let target = join2(dir, clean3);
-  for (let i = 1; existsSync2(target); i++) target = join2(dir, `${stem} (${i})${ext}`);
+  let target = join3(dir, clean3);
+  for (let i = 1; existsSync3(target); i++) target = join3(dir, `${stem} (${i})${ext}`);
   return target;
 }
 function outPath(ctx, out, fallback) {
@@ -1615,7 +1737,7 @@ var AUTH_OPS = [
       const next = "\u5728\u53E6\u4E00\u53F0\u7535\u8111\u4E0A\u8FD0\u884C `fdu auth import`\uFF0C\u7C98\u8D34\u540E\u56DE\u8F66\uFF08\u6216 `fdu auth import --file <\u6587\u4EF6>`\uFF09\u3002";
       if (a.out) {
         const target = resolve2(ctx.cwd, a.out);
-        if (existsSync3(target)) throw new FduError("BAD_ARGS", `${target} \u5DF2\u7ECF\u5B58\u5728\uFF0C\u4E0D\u8986\u76D6\u3002`, "\u6362\u4E00\u4E2A\u6587\u4EF6\u540D\u3002");
+        if (existsSync4(target)) throw new FduError("BAD_ARGS", `${target} \u5DF2\u7ECF\u5B58\u5728\uFF0C\u4E0D\u8986\u76D6\u3002`, "\u6362\u4E00\u4E2A\u6587\u4EF6\u540D\u3002");
         writeFileSync2(target, `${token}
 `, { mode: 384 });
         return { file: target, includes: Object.keys(files), cookieExpiry: expiry, next, warning: "\u8FD9\u4E2A\u6587\u4EF6\u80FD\u4EE3\u8868\u4F60\u767B\u5F55\u5B66\u6821\u7CFB\u7EDF\uFF1A\u4F20\u5B8C\u5C31\u5220\u6389\uFF0C\u4E0D\u8981\u53D1\u7ED9\u522B\u4EBA\u6216\u63D0\u4EA4\u5230\u4ED3\u5E93\u3002" };
@@ -1633,7 +1755,7 @@ var AUTH_OPS = [
     examples: ["fdu auth import", "fdu auth import --file fdu-session.txt", "cat fdu-session.txt | fdu auth import"],
     async run(ctx, a) {
       let text2;
-      if (a.file) text2 = readFileSync2(resolve2(ctx.cwd, a.file), "utf8");
+      if (a.file) text2 = readFileSync3(resolve2(ctx.cwd, a.file), "utf8");
       else if (!process.stdin.isTTY) text2 = await readStdin();
       else text2 = await needPrompt(ctx)("\u7C98\u8D34 fdu auth export \u5BFC\u51FA\u7684\u5185\u5BB9\uFF08\u7C98\u8D34\u540E\u4E0D\u4F1A\u663E\u793A\uFF0C\u76F4\u63A5\u6309\u56DE\u8F66\uFF09\uFF1A", { hidden: true });
       let bundle;
@@ -1686,7 +1808,7 @@ var AUTH_OPS = [
           try {
             mkdirSync2(ctx.store.dir, { recursive: true, mode: 448 });
             accessSync(ctx.store.dir, fsConstants.W_OK);
-            return { writable: true, mode: statSync2(ctx.store.dir).mode };
+            return { writable: true, mode: statSync3(ctx.store.dir).mode };
           } catch {
             return { writable: false };
           }
@@ -1697,7 +1819,7 @@ var AUTH_OPS = [
         },
         secretFiles: () => ["state.json", "mail.json", "hole.json", "library.json"].flatMap((name) => {
           try {
-            return [{ name, mode: statSync2(ctx.store.path(name)).mode }];
+            return [{ name, mode: statSync3(ctx.store.path(name)).mode }];
           } catch {
             return [];
           }
@@ -3967,7 +4089,7 @@ var COMMUNITY_OPS = [
 ];
 
 // src/ops/ehall.ts
-import { existsSync as existsSync4, mkdirSync as mkdirSync3 } from "node:fs";
+import { existsSync as existsSync5, mkdirSync as mkdirSync3 } from "node:fs";
 import { z as z5 } from "zod";
 
 // src/services/ehall.ts
@@ -4510,7 +4632,7 @@ var EHALL_OPS = [
       for (const s of steps) {
         if (s.action === "upload") {
           const p = outPath(ctx, s.file, "");
-          if (!existsSync4(p)) throw new FduError("NOT_FOUND", `\u8981\u4E0A\u4F20\u7684\u6587\u4EF6\u4E0D\u5B58\u5728\uFF1A${p}`);
+          if (!existsSync5(p)) throw new FduError("NOT_FOUND", `\u8981\u4E0A\u4F20\u7684\u6587\u4EF6\u4E0D\u5B58\u5728\uFF1A${p}`);
         }
       }
       if (!ctx.mcp && !a.handoff && !a.confirm) {

@@ -120,6 +120,8 @@ export class Session {
     hydrateSessionFromEnv(store);
   }
 
+  get storeDir(): string { return this.store.dir; }
+
   hasState(): boolean { return !!this.store.readJson<StorageState>(STATE); }
 
   /**
@@ -276,7 +278,7 @@ export class Session {
    * 在浏览器里打开页面，直到 done(page) 返回 true；返回最后一次读到的 HTML（含同源 iframe）。
    * 页面停在统一身份认证超过 stuckOnUisMs 时：无界面模式抛出 NeedLoginError，有界面模式继续等你登录。
    */
-  async withPage(url: string, done: (page: Page, html: string) => Promise<boolean> | boolean, opts: { headless: boolean; timeoutMs: number; stuckOnUisMs?: number; platform?: FudanPlatform }): Promise<string> {
+  async withPage(url: string, done: (page: Page, html: string) => Promise<boolean> | boolean, opts: { headless: boolean; timeoutMs: number; stuckOnUisMs?: number; platform?: FudanPlatform; onUisPage?: (page: Page) => Promise<boolean> }): Promise<string> {
     // 常驻页面里拿到的 Cookie 先合并回来，再从同一份状态开新窗口
     const pageStarted = Date.now();
     await this.dropBrowserPage();
@@ -290,12 +292,22 @@ export class Session {
       const deadline = Date.now() + opts.timeoutMs;
       let html = '';
       let onUisSince = 0;
+      let uisHandled = false;
       while (Date.now() < deadline) {
         await sleep(500);
         if (page.isClosed()) throw new FduError('NEED_LOGIN', '浏览器窗口被关闭了，没有完成登录。', '重新运行 `fdu login`。');
         if (isUisLoginUrl(page.url())) {
           onUisSince ||= Date.now();
-          if (opts.headless && Date.now() - onUisSince > (opts.stuckOnUisMs ?? 6000)) throw new NeedLoginError(opts.platform ?? 'elearning', undefined, { url });
+          if (opts.onUisPage && !uisHandled) {
+            const acted = await opts.onUisPage(page).catch(() => false);
+            if (acted) {
+              uisHandled = true;
+              onUisSince = Date.now();
+              continue;
+            }
+          }
+          const stuckLimit = uisHandled ? Math.max(opts.stuckOnUisMs ?? 6000, 12_000) : (opts.stuckOnUisMs ?? 6000);
+          if (opts.headless && Date.now() - onUisSince > stuckLimit) throw new NeedLoginError(opts.platform ?? 'elearning', undefined, { url });
           continue;
         }
         onUisSince = 0;
